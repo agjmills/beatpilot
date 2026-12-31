@@ -1,3 +1,10 @@
+## [0.5.2](https://github.com/agjmills/beatpilot/compare/v0.5.1...v0.5.2) (2026-12-31)
+
+
+### Bug Fixes
+
+* play in the Claude desktop app ([4ae58e7](https://github.com/agjmills/beatpilot/commit/4ae58e7b28f8bbc3940e331fad99cbd6ca0ce12d))
+
 ## [0.5.1](https://github.com/agjmills/beatpilot/compare/v0.5.0...v0.5.1) (2026-11-13)
 
 
