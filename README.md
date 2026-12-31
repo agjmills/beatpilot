@@ -84,6 +84,8 @@ Beatpilot doesn't care what writes the code — it just needs to know something 
 
 The plugin runs inside Claude Code as a mod (needs a recent Claude Code with plugin function hooks). It hears every prompt, tool call, agent and turn in-process, owns the ChucK engine for the session (it stops when the session ends), and draws the player, status line and optional phrase meter.
 
+It works in the terminal and in the Claude desktop app's Code tab (local sessions: the engine plays on the machine Claude Code runs on).
+
 Settings live in `/config` under Beatpilot:
 
 | Setting | Default | What it does |
@@ -92,7 +94,7 @@ Settings live in `/config` under Beatpilot:
 | Now playing in the status line | on | Genre, key, energy and bar |
 | Play bar above the prompt | on | The 16-bar phrase plus a pause/play button: click it, or `ctrl+x tab` then `p` |
 | New tune per prompt | on | Each prompt gets its own key and melody. Off: one tune per project |
-| Play in headless sessions | off | Also play during `claude -p` / SDK runs |
+| Play in headless sessions | off | Also play during `claude -p` / SDK runs that no app is attached to |
 
 `./install.sh` is the older route: shell hooks in `~/.claude/settings.json`, for setups without the plugin. Use one or the other, not both.
 

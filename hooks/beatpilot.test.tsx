@@ -1,4 +1,4 @@
-import type { On } from 'claude-code'
+import type { On, RenderSurface } from 'claude-code'
 import { describe, expect, mock, test } from 'claude-code/testing'
 
 import { chordName, energyFromRate, parseNow, scaleName, stampOf, stateText, statusText, tuneOf } from './music'
@@ -70,11 +70,14 @@ describe('music helpers', () => {
 })
 
 /** The host beneath the plugin: a run directory in memory, ChucK present. */
-function host(on: On) {
+function host(on: On, surfaces: readonly RenderSurface[] = []) {
   const files = new Map<string, string>()
+  const spawns: string[] = []
   const clock = mock.clock(on, { now: 1_000_000 })
   mock.store(on)
   on('session.start', (_, e) => ({ cwd: e.cwd }))
+  on('session.attach', (_, e) => ({ clientId: e.clientId }))
+  on('session.surfaces', () => ({ value: surfaces }))
   on('command.register', () => ({ value: { command: 'beatpilot' } }))
   on('ui.open', () => ({ value: { isPlaced: true } }))
   on('ui.status', () => ({ value: undefined }))
@@ -100,11 +103,12 @@ function host(on: On) {
   })
   on('ui.log', () => ({ value: undefined }))
   on('ui.toast', () => ({ value: undefined }))
-  on('process.spawn', async function* () {
+  on('process.spawn', async function* (_, e) {
+    spawns.push(e.argv.join(' '))
     yield* []
     return { value: { code: 0, signal: null } }
   })
-  return { files, clock }
+  return { files, clock, spawns }
 }
 
 const energyOf = (files: Map<string, string>): string | undefined => files.get('/run/bp/state')?.split('\n')[0]
@@ -149,6 +153,57 @@ test('a headless session plays nothing', async ($, on) => {
   const { files } = host(on)
   await $.session.start({ cwd: '/w', surface: null, isInteractive: false })
   expect(files.size).toBe(0)
+})
+
+const TYPED = { origin: { kind: 'composer' }, presentation: { isFullscreen: false, columns: 80 } } as const
+const DESKTOP = { surface: 'desktop', clientId: 'desktop:default' } as const
+
+test('music plays once the desktop app attaches', async ($, on) => {
+  const { files, clock } = host(on)
+  on('tool.call', () => ({ result: {} }))
+  await $.session.start({ cwd: '/work/app', surface: null, isInteractive: false })
+  expect(files.size).toBe(0)
+
+  await $.session.attach(DESKTOP)
+  await $.tool.call({ tool: 'Read', file_path: '/a' })
+  await clock.advance(1000)
+  expect(energyOf(files)).toBe('2')
+})
+
+test('a prompt sent before the app attaches still sets the tune', async ($, on) => {
+  const { files, clock } = host(on)
+  on('prompt.submit', (_, e) => ({ text: e.text }))
+  await $.session.start({ cwd: '/work/app', surface: null, isInteractive: false })
+  await $.prompt.submit({ text: 'fix the flaky test', wait: false, origin: { kind: 'composer' } })
+  expect(files.size).toBe(0)
+
+  await $.session.attach(DESKTOP)
+  await clock.advance(1000)
+  const t = tuneOf('fix the flaky test')
+  expect(files.get('/run/bp/state')?.split('\n').slice(0, 4).join(',')).toBe(`2,${t.key},${t.scale},${t.seed}`)
+})
+
+test('a reload under an attached app starts without a new attach', async ($, on) => {
+  const { files } = host(on, ['desktop'])
+  await $.session.start({ cwd: '/work/app', surface: 'desktop', isInteractive: false })
+  expect(files.get('/run/bp/genre')).toBe('techno\n')
+})
+
+test('play straight after pause starts the engine again, and it hears the state', async ($, on) => {
+  const { files, clock, spawns } = host(on)
+  await $.session.start({ cwd: '/w', surface: 'terminal', isInteractive: true })
+  files.set('/run/bp/now', NOW_TEXT)
+  await clock.advance(1100)
+  await $.command.run({ command: 'beatpilot', args: 'off', ...TYPED })
+  files.delete('/run/bp/now')
+  await $.command.run({ command: 'beatpilot', args: 'on', ...TYPED })
+  await clock.advance(1000)
+  expect(spawns.length).toBe(1)
+
+  files.delete('/run/bp/state') // as start.sh does
+  files.set('/run/bp/now', NOW_TEXT.replace('tick 321', 'tick 1'))
+  await clock.advance(2000)
+  expect(energyOf(files)).toBe('2')
 })
 
 const PANE = {

@@ -62,213 +62,236 @@ export const register: Register = (on, options) => {
   let energy = 2
   let agents = 0
   let callTimes: number[] = []
+  let hasPrompt = false
+  let startPlayer: (() => Promise<void>) | null = null
 
   on('session.start', async ($, e, next) => {
     const started = await next(e)
-    if (!e.isInteractive && !inHeadless) {
-      await update($, statusAtom, () => 'headless')
-      return started
-    }
-    const root = $.plugin.root
-    const printed = await $.process.run(['bash', `${root}/lib/paths.sh`, '--print'])
-    const run = printed.stdout.trim()
-    if (printed.exitCode !== 0 || run === '') {
-      $.ui.log(`beatpilot: no runtime directory: ${printed.stderr.trim()}`, { to: 'debug' })
-      return started
-    }
-    const path = (name: string): string => `${run}/${name}`
-    const env = { CLAUDE_PLUGIN_ROOT: root }
-
-    let lastTick = -1
-    let lastTickAt = 0
-    let spawnedAt = -Infinity
-    let owning = false
-    let lastWriteAt = 0
-    let writeQueued = false
-    let lastGenre = ''
-
-    const sh = async (argv: string[]): Promise<number> => {
-      try {
-        return (await $.process.run(argv, { env, timeoutMs: 15_000 })).exitCode
-      } catch {
-        return 127
-      }
-    }
-    const isDisabled = (): Promise<boolean> => $.fs.exists(path('disabled'))
-    const isLive = async (): Promise<boolean> =>
-      lastTick >= 0 && (await $.clock.now()) - lastTickAt < STALE_MS
-
-    const setStatus = async (status: EngineStatus): Promise<void> => {
-      await update($, statusAtom, () => status)
-      if (!showStatus) return
-      if (status === 'off') $.ui.status('♪ paused')
-      else if (status === 'missing') $.ui.status('♪ ChucK not installed')
-      else if (status === 'starting') $.ui.status('♪ starting…')
-      else if (status !== 'live') $.ui.status(undefined)
-    }
-
-    /** Starts an engine owned by this session unless one is already running. */
-    const ensureEngine = async (): Promise<void> => {
-      if (owning || (await isDisabled()) || (await isLive())) return
-      const at = await $.clock.now()
-      if (at - spawnedAt < STALE_MS) return
-      spawnedAt = at
-      if ((await sh(['sh', '-c', 'command -v chuck'])) !== 0) {
-        await setStatus('missing')
-        $.ui.toast('Beatpilot: ChucK is not installed (brew install chuck / sudo apt install chuck)')
-        return
-      }
-      await setStatus('starting')
-      owning = true
-      void (async () => {
-        // start.sh --foreground takes the lock, clears stale engines, then
-        // becomes the engine: the loop ending (or the session) kills it. With
-        // another session's engine already up it just exits.
-        try {
-          const child = $.process.spawn({ argv: [`${root}/start.sh`, '--foreground'], env })
-          for await (const { text } of child) $.ui.log(text.trimEnd(), { to: 'debug' })
-        } catch (error) {
-          $.ui.log(`beatpilot: engine did not start: ${String(error)}`, { to: 'debug' })
-        } finally {
-          owning = false
-        }
-      })()
-    }
-
-    const restartEngine = async (): Promise<void> => {
-      await sh([`${root}/stop.sh`])
-      lastTick = -1
-      spawnedAt = -Infinity
-      owning = false
-      await ensureEngine()
-    }
-
-    /** Writes the state file at most every WRITE_GAP_MS; a burst ends in one last write. */
-    const writeState = async (): Promise<void> => {
-      if (await isDisabled()) return
-      const at = await $.clock.now()
-      if (at - lastWriteAt < WRITE_GAP_MS) {
-        if (!writeQueued) {
-          writeQueued = true
-          $.clock.after(WRITE_GAP_MS, () => {
-            writeQueued = false
-            void writeState()
-          })
-        }
-        return
-      }
-      lastWriteAt = at
-      const tmp = path(`state.${Math.floor(at)}`)
-      await $.fs.write(tmp, stateText(energy, tune, at))
-      await sh(['mv', '-f', tmp, path('state')])
-      await ensureEngine()
-    }
-
-    const poll = async (): Promise<void> => {
-      let text = ''
-      try {
-        text = await $.fs.read(path('now'))
-      } catch {
-        text = ''
-      }
-      const now = parseNow(text)
-      const at = await $.clock.now()
-      if (now !== null && now.tick !== lastTick) {
-        lastTick = now.tick
-        lastTickAt = at
-        await update($, nowAtom, () => now)
-        if ((await read($, statusAtom)) !== 'live') await update($, statusAtom, () => 'live')
-        if (showStatus) $.ui.status(statusText(now))
-        if (lastGenre !== '' && now.genre !== lastGenre) $.ui.toast(`Beatpilot → ${now.genre}`)
-        lastGenre = now.genre
-      } else if (lastTick >= 0 && at - lastTickAt >= STALE_MS) {
-        lastTick = -1
-        await update($, nowAtom, () => null)
-        await setStatus((await isDisabled()) ? 'off' : 'idle')
-      }
-    }
-
-    const volume = async (): Promise<number> => {
-      const now = await read($, nowAtom)
-      if (now !== null && Number.isFinite(now.volume)) return now.volume
-      const stored = await $.store.get('volume')
-      return typeof stored === 'number' ? stored : 80
-    }
-
-    const setVolume = async (wanted: number): Promise<string> => {
-      const v = Math.max(0, Math.min(100, Math.round(wanted)))
-      await $.fs.write(path('volume'), `${v}\n`)
-      await $.store.set('volume', v)
-      const now = await read($, nowAtom)
-      if (now !== null) await update($, nowAtom, () => ({ ...now, volume: v }))
-      return `Beatpilot volume ${v}%.`
-    }
-
-    player = {
-      writeState,
-      volume,
-      setVolume,
-      pause: async () => {
-        await $.fs.write(path('disabled'), '')
-        await sh([`${root}/stop.sh`])
-        await update($, nowAtom, () => null)
-        await setStatus('off')
-        return 'Beatpilot paused.'
-      },
-      resume: async () => {
-        await sh(['rm', '-f', path('disabled')])
-        spawnedAt = -Infinity
-        energy = 2
-        await setStatus('idle')
-        await writeState()
-        return 'Beatpilot playing.'
-      },
-      newTune: async () => {
-        tune = tuneOf(`${Math.random()}`)
-        await writeState()
-        return 'New tune from the next phrase.'
-      },
-      // Through the plugin's setting, so /config, the pane and the command agree.
-      chooseGenre: async (wanted: string) => {
-        if (!isGenre(wanted)) return `Unknown genre: ${wanted}. Pick one of ${GENRES.join(', ')}.`
-        const row = (await $.config.list()).find(r => /^beatpilot[^.]*\.genre$/.test(r.key))
-        if (row !== undefined) {
-          const { deny } = await $.config.set({ key: row.key, value: wanted })
-          if (deny === undefined) return `Switching to ${wanted}.` // the reload applies it
-        }
-        await $.fs.write(path('genre'), `${wanted}\n`)
-        await restartEngine()
-        return `Switching to ${wanted}.`
-      },
-    }
-
-    tune = tuneOf(e.cwd) // the project's tune until the first prompt
-
     await $.command.register({
       name: 'beatpilot',
       description: 'Beatpilot: open the player, or on | off | <genre> | vol <0-100> | new',
       argumentHint: '[on|off|<genre>|vol N|new]',
     })
+    let starting: Promise<void> | null = null
+    const start = async (): Promise<void> => {
+      const root = $.plugin.root
+      const printed = await $.process.run(['bash', `${root}/lib/paths.sh`, '--print'])
+      const run = printed.stdout.trim()
+      if (printed.exitCode !== 0 || run === '') {
+        $.ui.log(`beatpilot: no runtime directory: ${printed.stderr.trim()}`, { to: 'debug' })
+        return
+      }
+      const path = (name: string): string => `${run}/${name}`
+      const env = { CLAUDE_PLUGIN_ROOT: root }
 
-    const storedVolume = await $.store.get('volume')
-    if (typeof storedVolume === 'number') await $.fs.write(path('volume'), `${storedVolume}\n`)
+      let lastTick = -1
+      let lastTickAt = 0
+      let spawnedAt = -Infinity
+      let owning = false
+      let resendState = false
+      let lastWriteAt = 0
+      let writeQueued = false
+      let lastGenre = ''
 
-    // Apply the genre setting when it changed (this load is the reload it caused).
-    const applied = await $.store.get('genre')
-    const hasGenreFile = await $.fs.exists(path('genre'))
-    if (applied !== genre || !hasGenreFile) {
-      await $.fs.write(path('genre'), `${genre}\n`)
-      await $.store.set('genre', genre)
+      const sh = async (argv: string[]): Promise<number> => {
+        try {
+          return (await $.process.run(argv, { env, timeoutMs: 15_000 })).exitCode
+        } catch {
+          return 127
+        }
+      }
+      const isDisabled = (): Promise<boolean> => $.fs.exists(path('disabled'))
+      const isLive = async (): Promise<boolean> =>
+        lastTick >= 0 && (await $.clock.now()) - lastTickAt < STALE_MS
+
+      const setStatus = async (status: EngineStatus): Promise<void> => {
+        await update($, statusAtom, () => status)
+        if (!showStatus) return
+        if (status === 'off') $.ui.status('♪ paused')
+        else if (status === 'missing') $.ui.status('♪ ChucK not installed')
+        else if (status === 'starting') $.ui.status('♪ starting…')
+        else if (status !== 'live') $.ui.status(undefined)
+      }
+
+      /** Starts an engine owned by this session unless one is already running. */
+      const ensureEngine = async (): Promise<void> => {
+        if (owning || (await isDisabled()) || (await isLive())) return
+        const at = await $.clock.now()
+        if (at - spawnedAt < STALE_MS) return
+        spawnedAt = at
+        if ((await sh(['sh', '-c', 'command -v chuck'])) !== 0) {
+          await setStatus('missing')
+          $.ui.toast('Beatpilot: ChucK is not installed (brew install chuck / sudo apt install chuck)')
+          return
+        }
+        await setStatus('starting')
+        owning = true
+        resendState = true // start.sh clears the state file on its way up
+        void (async () => {
+          // start.sh --foreground takes the lock, clears stale engines, then
+          // becomes the engine: the loop ending (or the session) kills it. With
+          // another session's engine already up it just exits.
+          try {
+            const child = $.process.spawn({ argv: [`${root}/start.sh`, '--foreground'], env })
+            for await (const { text } of child) $.ui.log(text.trimEnd(), { to: 'debug' })
+          } catch (error) {
+            $.ui.log(`beatpilot: engine did not start: ${String(error)}`, { to: 'debug' })
+          } finally {
+            owning = false
+          }
+        })()
+      }
+
+      const restartEngine = async (): Promise<void> => {
+        await sh([`${root}/stop.sh`])
+        lastTick = -1
+        spawnedAt = -Infinity
+        owning = false
+        await ensureEngine()
+      }
+
+      /** Writes the state file at most every WRITE_GAP_MS; a burst ends in one last write. */
+      const writeState = async (): Promise<void> => {
+        if (await isDisabled()) return
+        const at = await $.clock.now()
+        if (at - lastWriteAt < WRITE_GAP_MS) {
+          if (!writeQueued) {
+            writeQueued = true
+            $.clock.after(WRITE_GAP_MS, () => {
+              writeQueued = false
+              void writeState()
+            })
+          }
+          return
+        }
+        lastWriteAt = at
+        const tmp = path(`state.${Math.floor(at)}`)
+        await $.fs.write(tmp, stateText(energy, tune, at))
+        await sh(['mv', '-f', tmp, path('state')])
+        await ensureEngine()
+      }
+
+      const poll = async (): Promise<void> => {
+        let text = ''
+        try {
+          text = await $.fs.read(path('now'))
+        } catch {
+          text = ''
+        }
+        const now = parseNow(text)
+        const at = await $.clock.now()
+        if (now !== null && now.tick !== lastTick) {
+          lastTick = now.tick
+          lastTickAt = at
+          if (resendState) {
+            resendState = false
+            void writeState()
+          }
+          await update($, nowAtom, () => now)
+          if ((await read($, statusAtom)) !== 'live') await update($, statusAtom, () => 'live')
+          if (showStatus) $.ui.status(statusText(now))
+          if (lastGenre !== '' && now.genre !== lastGenre) $.ui.toast(`Beatpilot → ${now.genre}`)
+          lastGenre = now.genre
+        } else if (lastTick >= 0 && at - lastTickAt >= STALE_MS) {
+          lastTick = -1
+          await update($, nowAtom, () => null)
+          await setStatus((await isDisabled()) ? 'off' : 'idle')
+        }
+      }
+
+      const volume = async (): Promise<number> => {
+        const now = await read($, nowAtom)
+        if (now !== null && Number.isFinite(now.volume)) return now.volume
+        const stored = await $.store.get('volume')
+        return typeof stored === 'number' ? stored : 80
+      }
+
+      const setVolume = async (wanted: number): Promise<string> => {
+        const v = Math.max(0, Math.min(100, Math.round(wanted)))
+        await $.fs.write(path('volume'), `${v}\n`)
+        await $.store.set('volume', v)
+        const now = await read($, nowAtom)
+        if (now !== null) await update($, nowAtom, () => ({ ...now, volume: v }))
+        return `Beatpilot volume ${v}%.`
+      }
+
+      player = {
+        writeState,
+        volume,
+        setVolume,
+        pause: async () => {
+          await $.fs.write(path('disabled'), '')
+          await sh([`${root}/stop.sh`])
+          lastTick = -1
+          owning = false
+          await update($, nowAtom, () => null)
+          await setStatus('off')
+          return 'Beatpilot paused.'
+        },
+        resume: async () => {
+          await sh(['rm', '-f', path('disabled')])
+          spawnedAt = -Infinity
+          energy = 2
+          await setStatus('idle')
+          await writeState()
+          return 'Beatpilot playing.'
+        },
+        newTune: async () => {
+          tune = tuneOf(`${Math.random()}`)
+          await writeState()
+          return 'New tune from the next phrase.'
+        },
+        // Through the plugin's setting, so /config, the pane and the command agree.
+        chooseGenre: async (wanted: string) => {
+          if (!isGenre(wanted)) return `Unknown genre: ${wanted}. Pick one of ${GENRES.join(', ')}.`
+          const row = (await $.config.list()).find(r => /^beatpilot[^.]*\.genre$/.test(r.key))
+          if (row !== undefined) {
+            const { deny } = await $.config.set({ key: row.key, value: wanted })
+            if (deny === undefined) return `Switching to ${wanted}.` // the reload applies it
+          }
+          await $.fs.write(path('genre'), `${wanted}\n`)
+          await restartEngine()
+          return `Switching to ${wanted}.`
+        },
+      }
+
+      if (!hasPrompt || !newTunePerPrompt) tune = tuneOf(e.cwd) // the project's tune until the first prompt
+      if ((await read($, statusAtom)) === 'headless') await update($, statusAtom, () => 'idle')
+
+      const storedVolume = await $.store.get('volume')
+      if (typeof storedVolume === 'number') await $.fs.write(path('volume'), `${storedVolume}\n`)
+
+      // Apply the genre setting when it changed (this load is the reload it caused).
+      const applied = await $.store.get('genre')
+      const hasGenreFile = await $.fs.exists(path('genre'))
+      if (applied !== genre || !hasGenreFile) {
+        await $.fs.write(path('genre'), `${genre}\n`)
+        await $.store.set('genre', genre)
+      }
+
+      // A reload kills the engine this session owned: bring it back if music was on.
+      const before = await read($, nowAtom)
+      if (await isDisabled()) await setStatus('off')
+      else if (before !== null && before.genre !== genre) await restartEngine()
+      else if (before !== null) await ensureEngine()
+
+      $.clock.every(POLL_MS, () => void poll())
+      if (hasPrompt) await writeState()
     }
+    startPlayer = () => (starting ??= start())
 
-    // A reload kills the engine this session owned: bring it back if music was on.
-    const before = await read($, nowAtom)
-    if (await isDisabled()) await setStatus('off')
-    else if (before !== null && before.genre !== genre) await restartEngine()
-    else if (before !== null) await ensureEngine()
-
-    $.clock.every(POLL_MS, () => void poll())
+    // The apps run Claude Code through the SDK, so isInteractive is false there
+    // too: an attached surface is what tells them from `claude -p`. A reload
+    // raises no new session.attach, hence the check here as well.
+    if (e.isInteractive || inHeadless || (await $.session.surfaces()).length > 0) await startPlayer()
+    else if (starting === null) await update($, statusAtom, () => 'headless')
     return started
+  })
+
+  on('session.attach', async ($, e, next) => {
+    const attached = await next(e)
+    await startPlayer?.()
+    return attached
   })
 
   on('command.run', { command: 'beatpilot' }, async ($, e) => {
@@ -292,12 +315,14 @@ export const register: Register = (on, options) => {
 
   on('prompt.submit', async ($, e, next) => {
     const result = await next(e)
-    if (player !== null) {
-      // A new task gets a new tune; the engine brings it in at the next phrase.
-      if (newTunePerPrompt && e.text.trim() !== '') tune = tuneOf(e.text)
-      energy = Math.max(2, energyFromRate(callTimes, await $.clock.now(), agents))
-      await player.writeState()
+    // A new task gets a new tune; the engine brings it in at the next phrase.
+    // Kept even with no player yet: an app may attach after the first prompt.
+    if (e.text.trim() !== '') {
+      hasPrompt = true
+      if (newTunePerPrompt) tune = tuneOf(e.text)
     }
+    energy = Math.max(2, energyFromRate(callTimes, await $.clock.now(), agents))
+    if (player !== null) await player.writeState()
     return result
   })
 
