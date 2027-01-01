@@ -279,6 +279,26 @@ test('the play bar pauses and resumes the music, on every surface', async ($, on
   }
 })
 
+test('the play bar switches genre, on every surface', async ($, on) => {
+  const { files, clock } = host(on)
+  on('config.list', () => ({ value: [] }))
+  await $.session.start({ cwd: '/w', surface: 'terminal', isInteractive: true })
+
+  for (const [surface, wanted] of [['terminal', 'dub'], ['desktop', 'goa']] as const) {
+    files.set('/run/bp/now', NOW_TEXT.replace('tick 321', `tick ${500 + surface.length}`))
+    await clock.advance(1100)
+    const ui = await $.ui.mount({ ...BAND, surface })
+    expect((await ui.find({ key: 'genre' }))?.props.value).toBe('techno')
+    await ui.select({ key: 'genre', value: wanted })
+    await clock.advance(100)
+    expect(files.get('/run/bp/genre')).toBe(`${wanted}\n`)
+    await ui.unmount()
+    const pane = await $.ui.mount({ ...PANE, surface })
+    expect((await pane.find({ key: 'genre' }))?.props.value).toBe(wanted)
+    await pane.unmount()
+  }
+})
+
 test('the play bar stays out of the way before any music', async ($, on) => {
   host(on)
   await $.session.start({ cwd: '/w', surface: 'terminal', isInteractive: true })

@@ -32,7 +32,7 @@
     "band": {
       "type": "boolean",
       "title": "Play bar above the prompt",
-      "description": "A one-line bar above the prompt with the 16-bar phrase and a pause/play button",
+      "description": "A one-line bar above the prompt with the 16-bar phrase, a genre dropdown and a pause/play button",
       "default": true
     },
     "tunePerPrompt": {
