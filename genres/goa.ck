@@ -24,7 +24,7 @@ me.dir() + "/../samples/goa/" => string smpDir;
 // ============ CLOCK ============
 145.0 => float BPM;
 (60.0 / BPM / 4.0)::second => dur stepDur;
-4 => int SUBSTEPS;
+(stepDur / 1::ms) / 4.0 => float SUBMS; // ms per quarter step, the unit the control rates were tuned in
 0.5 => float swingAmt; // goa is straight — driving, no shuffle
 
 // ============ STATE ============
@@ -38,8 +38,15 @@ me.dir() + "/../samples/goa/" => string smpDir;
 0.0 => float masterGain;
 0.0 => float masterTarget;
 0.8 => float volume;
-0 => int variant;
 0 => int drumFill;
+0 => int arrLevel;
+0 => int keyOff;
+0 => int keyEff;
+-1 => int pendEnergy;
+4 => int curDrum;
+1 => int curBass;
+-1 => int buildBar;
+0.0 => float buildP;
 
 // ============ FX STATE ============
 0 => int fxType;
@@ -50,6 +57,8 @@ me.dir() + "/../samples/goa/" => string smpDir;
 0 => int introActive;
 0 => int introBar;
 0 => int introLen;
+20.0 => float hpfTarget;
+20.0 => float hpfCur;
 
 // ============ PHRASE / SONG STRUCTURE ============
 // Goa progressions stay in dark/eastern territory. Degrees index the 7-note
@@ -77,8 +86,55 @@ int motif[64];
 int bassLine[64];
 0 => int motifGenerated;
 0 => int phraseStep;
+0 => int peakStep;
 
 int arrangement[16];
+int drumLv[16];   // 0 out, 1 tops, 2 kick + hats, 3 full, 4 build (no kick)
+int bassGate[16];
+int bassAcc[64];
+int bassSld[64];
+
+fun int floorDiv(int a, int b) {
+    if(a >= 0) return a / b;
+    return -((-a + b - 1) / b);
+}
+
+fun int iabs(int x) {
+    if(x < 0) return -x;
+    return x;
+}
+
+fun float jitter(int n) {
+    (n * 1103515245 + 12345) & 0x7fffffff => int h;
+    return ((h >> 8) % 1001 - 500) / 10000.0;
+}
+
+fun void setForm(int a[], int d[], int b[]) {
+    for(0 => int i; i < 16; i++) { a[i] => arrangement[i]; d[i] => drumLv[i]; b[i] => bassGate[i]; }
+}
+
+// Five passes: statement, development, breakdown (build in its last 4 bars),
+// drop in a new key, stripped version. The cell and scale never change.
+fun void setArrangement() {
+    phraseRepeat % 5 => int f;
+    [1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1] @=> int on[];
+    [3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3] @=> int full[];
+    if(f == 0) {
+        setForm([2,2,2,2, 3,3,3,3, 3,3,3,3, 2,2,2,2], [2,2,2,2, 3,3,3,3, 3,3,3,3, 3,3,3,3], on);
+    } else if(f == 1) {
+        if((seed + phraseRepeat / 5) % 2 == 0) setForm([3,3,3,3, 2,2,2,2, 3,3,3,3, 3,3,3,3], full, on);
+        else setForm([1,1,1,1, 3,3,3,3, 2,2,2,2, 3,3,3,3], full, on);
+    } else if(f == 2) {
+        setForm([2,2,2,2, 3,3,3,3, 3,3,3,3, 2,2,2,2], [0,0,0,0, 1,1,1,1, 1,1,1,1, 4,4,4,4],
+                [0,0,0,0, 0,0,0,0, 1,1,1,1, 1,1,1,1]);
+    } else if(f == 3) {
+        setForm([3,3,3,3, 3,3,3,3, 3,3,3,3, 2,2,2,2], full, on);
+    } else {
+        setForm([1,1,1,1, 2,2,2,2, 3,3,3,3, 1,1,1,1], [3,3,3,3, 3,3,3,3, 2,2,2,2, 3,3,3,3], on);
+    }
+    if(f == 3) 5 => keyOff; else 0 => keyOff;
+    key + keyOff => keyEff;
+}
 
 fun void generateMotif() {
     seed => int s;
@@ -92,35 +148,43 @@ fun void generateMotif() {
     leaps[s % leaps.cap()] => int leap1;
     leap1 => cellDeg[1];
     [1, 2, -1, 1, 0] @=> int resolves[];
-    cellDeg[1] + resolves[(s / 2) % resolves.cap()] => cellDeg[2];
+    // A cell that returns to its first note (0,1,0) is its own retrograde
+    for(0 => int k; k < resolves.cap(); k++) {
+        cellDeg[1] + resolves[((s / 7) + k) % resolves.cap()] => cellDeg[2];
+        if(cellDeg[2] != cellDeg[0]) break;
+    }
 
     // Goa rhythm: tight, driving — every other 16th
     [[0, 2, 4], [0, 2, 6], [2, 4, 6], [0, 4, 6], [0, 2, 8]] @=> int cellRhythms[][];
-    cellRhythms[(s / 3) % cellRhythms.cap()] @=> int cR[];
+    cellRhythms[(s / 11) % cellRhythms.cap()] @=> int cR[];
     cR[0] => cellPos[0]; cR[1] => cellPos[1]; cR[2] => cellPos[2];
 
-    s % 3 => int varType;
+    (s / 13) % 3 => int varType;
 
     // Bar 1: cell
     for(0 => int i; i < 3; i++) cellDeg[i] => motif[cellPos[i]];
 
-    // Bar 2: cell varied
+    // Bar 2: cell varied — up a third, retrograde or inverted
     if(varType == 0) {
         for(0 => int i; i < 3; i++) cellDeg[i] + 2 => motif[16 + cellPos[i]];
     } else if(varType == 1) {
         cellDeg[2] => motif[16 + cellPos[0]];
         cellDeg[1] => motif[16 + cellPos[1]];
-        cellDeg[0] => motif[16 + cellPos[2]]; // retrograde
+        cellDeg[0] => motif[16 + cellPos[2]];
     } else {
-        for(0 => int i; i < 3; i++) cellDeg[i] - 1 => motif[16 + cellPos[i]];
+        for(0 => int i; i < 3; i++) -cellDeg[i] => motif[16 + cellPos[i]];
     }
 
     // Bar 3: ascending climax — classic goa "up the scale" peak
     for(0 => int i; i < 3; i++) cellDeg[i] + 4 => motif[32 + cellPos[i]];
     cellDeg[1] + 4 => motif[32 + 8];
     cellDeg[2] + 4 => motif[32 + 10];
-    cellDeg[0] + 5 => motif[32 + 12];
-    cellDeg[1] + 5 => motif[32 + 14];
+    cellDeg[1] + 5 => motif[32 + 12];
+    cellDeg[2] + 5 => motif[32 + 14];
+    32 => peakStep;
+    for(32 => int i; i < 48; i++) {
+        if(motif[i] != REST && (motif[peakStep] == REST || motif[i] > motif[peakStep])) i => peakStep;
+    }
 
     // Bar 4: descend back to root
     cellDeg[2] => motif[48];
@@ -128,74 +192,97 @@ fun void generateMotif() {
     cellDeg[0] => motif[56];
     0 => motif[60];
 
-    // --- ROLLING PSY BASS LINE ---
     // The goa/psy roll: K-b-b-b. The kick owns every beat, the bass fills the
-    // three 16ths after it, so they never fight. Mostly root (the drive),
-    // with the cell's interval as the passing tone on the last 16th of beats
-    // 2 and 4, and an octave lift (degree 7) in the busier bars.
+    // three 16ths after it: mostly root, the cell's interval as the passing
+    // tone on the last 16th of beats 2 and 4, octave lifts in the busy bar 3.
     for(0 => int i; i < PHRASE_LEN; i++) {
-        if(i % 4 == 0) REST => bassLine[i];          // kick's slot
-        else if(i % 8 == 7) cellDeg[1] => bassLine[i]; // cell interval
+        if(i % 4 == 0) REST => bassLine[i];
+        else if(i % 8 == 7) cellDeg[1] => bassLine[i];
         else 0 => bassLine[i];
     }
-    // Bar 2: passing tone follows the lead's variation
     for(16 => int i; i < 32; i++) {
         if(i % 8 == 7) {
             if(varType == 0) cellDeg[1] + 2 => bassLine[i];
             else if(varType == 1) cellDeg[2] => bassLine[i];
-            else cellDeg[1] - 1 => bassLine[i];
+            else -cellDeg[1] => bassLine[i];
         }
     }
-    // Bar 3: busier — the whole cell walks through the roll, octave lifts
     for(32 => int i; i < 48; i++) {
         if(i % 4 == 3) cellDeg[((i - 32) / 4) % 3] => bassLine[i];
         else if(i % 8 == 2) 7 => bassLine[i];
     }
-    // Bar 4: just roots, resolving
     for(48 => int i; i < 64; i++) if(i % 4 != 0) 0 => bassLine[i];
-
-    // --- ARRANGEMENT ---
-    s % 3 => int arrType;
-    if(arrType == 0) {
-        // Build from bass, layer pad, drop lead, breakdown briefly, slam back
-        [1,1,1,1, 2,2,3,3, 3,3,3,3, 1,1,3,3] @=> int arrA[];
-        for(0 => int i; i < 16; i++) arrA[i] => arrangement[i];
-    } else if(arrType == 1) {
-        // Long peak — lead carries most of the phrase
-        [2,2,3,3, 3,3,3,3, 3,3,3,3, 2,2,1,1] @=> int arrB[];
-        for(0 => int i; i < 16; i++) arrB[i] => arrangement[i];
-    } else {
-        // Pulse: lead drops in and out for tension
-        [2,2,2,2, 3,3,3,3, 2,2,2,2, 3,3,3,3] @=> int arrC[];
-        for(0 => int i; i < 16; i++) arrC[i] => arrangement[i];
+    // 303-style octave lifts on the 2nd 16th after the kick
+    (s / 17) % 3 => int liftT;
+    for(0 => int i; i < 48; i++) {
+        if(i % 4 == 2 && bassLine[i] == 0) {
+            if(liftT == 0 || (liftT == 1 && (i / 4) % 2 == 0) || (liftT == 2 && (i / 4) % 2 == 1)) 7 => bassLine[i];
+        }
     }
+    // Passing tones stay stepwise from the root or land on a chord tone
+    for(0 => int i; i < PHRASE_LEN; i++) {
+        if(bassLine[i] == REST) continue;
+        bassLine[i] - floorDiv(bassLine[i], 7) * 7 => int rel;
+        if(rel == 3) bassLine[i] + 1 => bassLine[i];
+        else if(rel == 5) bassLine[i] - 1 => bassLine[i];
+    }
+    // Accents on lifted and passing notes; slides into any note that changes pitch
+    for(0 => int i; i < PHRASE_LEN; i++) {
+        0 => bassAcc[i]; 0 => bassSld[i];
+        if(bassLine[i] == REST) continue;
+        if(bassLine[i] != 0) 1 => bassAcc[i];
+        bassLine[(i + 63) % 64] => int pv;
+        if(pv != REST && pv != bassLine[i]) 1 => bassSld[i];
+    }
+
+    setArrangement();
 
     0 => phraseStep;
     1 => motifGenerated;
 }
-
-// ============ TRANSITION STATE ============
-0 => int transition;
-0 => int transitionBars;
-0 => int transitionStep;
 
 // ============ VOICE TRIGGER STATE ============
 0 => int voiceCooldown;  // bars to wait before next voice trigger
 0 => int voiceLastIdx;   // last sample index used (avoid repeats)
 
 // ============ MASTER BUS ============
-Gain masterOut => HPF fxHPF => dac;
-20.0 => fxHPF.freq; 0.8 => fxHPF.Q;
-Gain master => masterOut;
-0.0 => master.gain;
+Gain masterL => HPF fxHPFL => Dyno limL => dac.left;
+Gain masterR => HPF fxHPFR => Dyno limR => dac.right;
+20.0 => fxHPFL.freq; 0.8 => fxHPFL.Q;
+20.0 => fxHPFR.freq; 0.8 => fxHPFR.Q;
+limL.limit(); 0.7 => limL.thresh; 5::ms => limL.attackTime; 100::ms => limL.releaseTime;
+limR.limit(); 0.7 => limR.thresh; 5::ms => limR.attackTime; 100::ms => limR.releaseTime;
+0.0 => masterL.gain; 0.0 => masterR.gain;
+1.11 => float OUT_TRIM;
+
+fun void setHPF(float f) {
+    f => fxHPFL.freq;
+    f => fxHPFR.freq;
+}
+
+// Held here: an unreferenced Pan2 is freed and silences its source
+Pan2 @ pans[32];
+0 => int panCount;
+
+fun Pan2 route(UGen src, float pos) {
+    Pan2 p;
+    p @=> pans[panCount];
+    panCount + 1 => panCount;
+    pos => p.pan;
+    src => p;
+    p.left => masterL;
+    p.right => masterR;
+    return p;
+}
 
 // ============ SAMPLE BUFFERS ============
-SndBuf smpKick => Gain smpKickG => master;
-SndBuf smpHat => Gain smpHatG => master;
-SndBuf smpHatOpen => Gain smpHatOpenG => master;
-SndBuf smpClap => Gain smpClapG => master;
+SndBuf smpKick => Gain smpKickG;
+SndBuf smpHat => Gain smpHatG;
+SndBuf smpHatOpen => Gain smpHatOpenG;
+SndBuf smpClap => Gain smpClapG;
 0.0 => smpKickG.gain; 0.0 => smpHatG.gain;
 0.0 => smpHatOpenG.gain; 0.0 => smpClapG.gain;
+route(smpKickG, 0.0); route(smpHatG, -0.25); route(smpHatOpenG, 0.3); route(smpClapG, 0.0);
 
 FileIO smpTest;
 if(smpTest.open(smpDir + "kick.wav", FileIO.READ)) {
@@ -218,7 +305,8 @@ if(smpTest.open(smpDir + "kick.wav", FileIO.READ)) {
 // Up to 8 voice clips loaded from samples/goa/voice/voice_*.wav
 // Played sparingly — at phrase boundaries, breakdowns, new phases.
 // Routes through the lead delay for that classic goa cinematic-with-echo feel.
-SndBuf voice1 => Gain voiceG => master;
+Gain voiceG;
+SndBuf voice1 => voiceG;
 SndBuf voice2 => voiceG;
 SndBuf voice3 => voiceG;
 SndBuf voice4 => voiceG;
@@ -227,6 +315,7 @@ SndBuf voice6 => voiceG;
 SndBuf voice7 => voiceG;
 SndBuf voice8 => voiceG;
 0.45 => voiceG.gain; // sits under the mix; the delays carry the echo
+route(voiceG, 0.0);
 SndBuf @ voices[8];
 voice1 @=> voices[0]; voice2 @=> voices[1]; voice3 @=> voices[2]; voice4 @=> voices[3];
 voice5 @=> voices[4]; voice6 @=> voices[5]; voice7 @=> voices[6]; voice8 @=> voices[7];
@@ -245,8 +334,6 @@ for(0 => int vi; vi < 8; vi++) {
 if(voiceCount > 0) <<< "Beatpilot [goa]: ", voiceCount, " voice samples loaded" >>>;
 
 // ============ SCALES (full 7-note eastern/dark modes) ============
-// Full modes so stacked thirds are real triads and the lead can run the
-// eastern lines goa is built on (pentatonic subsets made b2-tritone "chords").
 // 0: phrygian — dark eastern       1: phrygian dominant (hijaz) — goa staple
 // 2: harmonic minor — cinematic    3: aeolian — darker, open
 [[0,1,3,5,7,8,10], [0,1,4,5,7,8,10], [0,2,3,5,7,8,11], [0,2,3,5,7,8,10]] @=> int scales[][];
@@ -254,28 +341,26 @@ if(voiceCount > 0) <<< "Beatpilot [goa]: ", voiceCount, " voice samples loaded" 
 fun int note(int degree, int octave) {
     scales[scaleType] @=> int scl[];
     scl.cap() => int n;
-    degree => int d; octave => int o;
-    while(d < 0) { d + n => d; o - 1 => o; } // negative degrees go below the root
-    return key + o * 12 + scl[d % n] + (d / n) * 12;
+    floorDiv(degree, n) => int oct;
+    return keyEff + (octave + oct) * 12 + scl[degree - oct * n];
 }
 
 // Transpose by chord root toward the nearest direction (voice-leading):
-// degrees 4-6 go down instead of up, keeping lead and pad in one register.
+// degrees 4-6 go down instead of up, keeping lead and bass in one register.
 fun int chordOffset() {
     if(chordRoot >= 4) return chordRoot - 7;
     return chordRoot;
 }
 
 // ============ KICK (deep, punchy 4/4) ============
-SinOsc kickOsc => LPF kickLPF => Gain kickG => master;
+SinOsc kickOsc => Gain kickG;
 0.0 => kickOsc.gain;
-300.0 => kickLPF.freq;
 0.4 => kickG.gain;
-0.0 => float kickPh;
 Noise kickClick => BPF kickClickBP => ADSR kickClickEnv => kickG;
 3500.0 => kickClickBP.freq; 1.5 => kickClickBP.Q;
 kickClickEnv.set(0.2::ms, 8::ms, 0.0, 3::ms);
 0.3 => kickClick.gain;
+route(kickG, 0.0);
 
 // Goa: pure 4-on-floor at all energies above 0
 [[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0],
@@ -287,10 +372,11 @@ kickClickEnv.set(0.2::ms, 8::ms, 0.0, 3::ms);
 [1.0, 0.0, 0.0, 0.0, 0.95, 0.0, 0.0, 0.0, 0.95, 0.0, 0.0, 0.0, 0.9, 0.0, 0.0, 0.0] @=> float kickVel[];
 
 // ============ CLOSED HAT ============
-Noise chN => HPF chHP => ADSR chEnv => Gain chG => master;
+Noise chN => HPF chHP => ADSR chEnv => Gain chG;
 9000.0 => chHP.freq;
 chEnv.set(0.3::ms, 18::ms, 0.0, 5::ms);
 0.06 => chG.gain;
+route(chG, -0.25);
 
 // Closed hats: off-beat at energy 1, 16th ghosts around the open hat above
 [[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0],
@@ -299,10 +385,11 @@ chEnv.set(0.3::ms, 18::ms, 0.0, 5::ms);
  [1,1,0,1,1,1,0,1,1,1,0,1,1,1,0,1]] @=> int chPat[][];
 
 // ============ OPEN HAT (classic trance off-beats) ============
-Noise ohN => BPF ohBP => ADSR ohEnv => Gain ohG => master;
+Noise ohN => BPF ohBP => ADSR ohEnv => Gain ohG;
 9500.0 => ohBP.freq; 1.8 => ohBP.Q;
 ohEnv.set(1::ms, 180::ms, 0.04, 120::ms);
 0.06 => ohG.gain;
+route(ohG, 0.3);
 
 // Open hat on every off-beat (the "and": steps 2, 6, 10, 14) at energy 2+ — the trance pulse
 [[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0],
@@ -312,107 +399,401 @@ ohEnv.set(1::ms, 180::ms, 0.04, 120::ms);
 
 // ============ ACID BASS (the goa squelch) ============
 // Saw + sub-sine through resonant LPF with per-note envelope
-SawOsc bassOsc1 => LPF bassF => Gain bassG => master;
+SawOsc bassOsc1 => LPF bassF => Gain bassG;
 SawOsc bassOsc2 => bassF;  // detuned partner
-SinOsc bassSub => Gain bassSubG => master;  // sub layer
+SinOsc bassSub => Gain bassSubG;  // sub layer
 0.5 => bassOsc1.gain; 0.4 => bassOsc2.gain;
 0.0 => bassSub.gain; 0.5 => bassSubG.gain;
 600.0 => bassF.freq; 6.0 => bassF.Q;  // high resonance = squelch
-0.18 => bassG.gain;
-1500.0 => float bassFiltTarget;
+0.13 => bassG.gain;
+route(bassG, 0.0); route(bassSubG, 0.0);
 0.0 => float bassEnv;        // per-note amplitude env
+0.0 => float bassFreqC; 0.0 => float bassFreqT; 0.0 => float bassSubC; 0.0 => float bassSubT;
+0 => int bassSlide;
+1.0 => float bassPeak;
+0 => int bassAtk;
 0.0 => float bassFiltEnv;    // per-note filter env
+600.0 => float bassRest;
 0.0 => float bassDriftPhase;
 
 // ============ LEAD (psychedelic FM) ============
-// FM synth: carrier + modulator with high mod depth = trance lead
-SinOsc ldMod => SinOsc ldOsc => LPF ldF => Gain ldDry => master;
-SinOsc ldOsc2 => ldF;  // detuned partner for width
-2 => ldOsc.sync;   // FM mode (2 = FM; 3 is not a valid mode)
-0.7 => ldOsc.gain; 0.3 => ldOsc2.gain;
-3000.0 => ldF.freq; 1.2 => ldF.Q;
+// Detuned saw pair plus an FM pair (index ~2.5, falling with the note) through a
+// resonant LPF whose cutoff is swept by a per-note envelope.
+SawOsc ldSaw1 => LPF ldF => ADSR ldEnv => Gain ldDry;
+SawOsc ldSaw2 => ldF;
+SinOsc ldMod => SinOsc ldOsc => ldF;
+ldMod => SinOsc ldOsc2 => ldF;
+2 => ldOsc.sync; 2 => ldOsc2.sync;   // FM mode (2 = FM; 3 is not a valid mode)
+0.30 => ldSaw1.gain; 0.30 => ldSaw2.gain; 0.25 => ldOsc.gain; 0.20 => ldOsc2.gain;
+ldEnv.set(3::ms, 140::ms, 0.55, 90::ms);
+1500.0 => ldF.freq; 4.0 => ldF.Q;
 0.0 => ldDry.gain;
-3000.0 => float ldFiltTarget;
-0.0 => float ldAmpTarget;
-0.0 => float ldAmpCurrent;
-0.0 => float ldModDepthTarget;
-0.0 => float ldModDepth;
+route(ldDry, 0.0);
+440.0 => float ldFreq;
+900.0 => float ldFiltBase;
+0.0 => float ldFiltEnvV;
+1000.0 => float ldFiltPeakV;
+0.0 => float ldModHz;
+0.0 => float ldDriftPhase;
+0 => int ldGate;
+0 => int lastLdMidi;
 
-// Goa lead delay: 3/16 (dotted-eighth) for that classic psy-echo
-ldDry => Delay ldDly1 => Gain ldDlyFb => LPF ldDlyF => master;
-ldDlyFb => ldDly1;
+// Goa lead delays: 3/16 (dotted-eighth) left and a quarter right. Wet is tapped
+// outside the feedback loop so it sets the echo level independently of the tail.
+0.50 => float dFb1Base; 0.36 => float dWet1Base;
+0.40 => float dFb2Base; 0.28 => float dWet2Base;
+ldDry => Delay ldDly1 => LPF ldDlyF1 => Gain ldDlyFb1 => ldDly1;
 (stepDur * 3) => ldDly1.max => ldDly1.delay;
-0.55 => ldDlyFb.gain;   // longer feedback tail than techno
-0.10 => ldDly1.gain;    // wetter — delay is part of the sound
-2200.0 => ldDlyF.freq;
+ldDlyF1 => Gain ldWet1;
+2200.0 => ldDlyF1.freq;
+dFb1Base => ldDlyFb1.gain; dWet1Base => ldWet1.gain;
+route(ldWet1, -0.6);
 
-// Second delay: quarter-note for ping-pong feel
-ldDry => Delay ldDly2 => Gain ldDlyFb2 => LPF ldDlyF2 => master;
-ldDlyFb2 => ldDly2;
+ldDry => Delay ldDly2 => LPF ldDlyF2 => Gain ldDlyFb2 => ldDly2;
 (stepDur * 4) => ldDly2.max => ldDly2.delay;
-0.40 => ldDlyFb2.gain;
-0.05 => ldDly2.gain;
+ldDlyF2 => Gain ldWet2;
 1800.0 => ldDlyF2.freq;
+dFb2Base => ldDlyFb2.gain; dWet2Base => ldWet2.gain;
+route(ldWet2, 0.6);
 
-// Route voice into the delay lines for echo trails
 voiceG => ldDly1;
 voiceG => ldDly2;
 
 // ============ PAD (atmospheric, slow) ============
-TriOsc padOsc1 => LPF padF => Gain padG => master;
-SinOsc padOsc2 => padF;
-TriOsc padOsc3 => padF;
-TriOsc padOsc4 => padF;  // detuned partner of the root, slowly drifting
-0.22 => padOsc1.gain; 0.28 => padOsc2.gain; 0.18 => padOsc3.gain; 0.16 => padOsc4.gain;
+// Left: root + third; right: drifting root partner + fifth.
+TriOsc padOsc1 => LPF padFL => Gain padGL;
+SinOsc padOsc2 => padFL;
+TriOsc padOsc3 => LPF padFR => Gain padGR;
+TriOsc padOsc4 => padFR;
+0.22 => padOsc1.gain; 0.20 => padOsc2.gain; 0.20 => padOsc3.gain; 0.22 => padOsc4.gain;
+route(padGL, -0.4); route(padGR, 0.4);
 0.0 => float padRootFreq;
 0.0 => float padDriftPhase;
-500.0 => padF.freq; 1.6 => padF.Q;
-0.0 => padG.gain;
+500.0 => padFL.freq; 1.6 => padFL.Q;
+500.0 => padFR.freq; 1.6 => padFR.Q;
+0.0 => padGL.gain; 0.0 => padGR.gain;
+500.0 => float padFreqCur;
+0.0 => float padGainCur;
 0.0 => float padGainTarget;
 500.0 => float padFiltTarget;
 0.0 => float padLfoPhase;
+[52, 56, 59] @=> int padVox[];
+
+fun void setPadQ(float q) {
+    q => padFL.Q;
+    q => padFR.Q;
+}
 
 // ============ CLAP (on 2 and 4) ============
-Noise clpN => BPF clpBP => ADSR clpEnv => Gain clpG => master;
+Noise clpN => BPF clpBP => ADSR clpEnv => Gain clpG;
 1300.0 => clpBP.freq; 2.2 => clpBP.Q;
 clpEnv.set(0.5::ms, 70::ms, 0.0, 25::ms);
 0.0 => clpG.gain;
+route(clpG, 0.0);
 
 [[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0],
  [0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0],
  [0,0,0,0,1,0,0,0,0,0,0,0,1,0,0,0],
  [0,0,0,0,1,0,0,0,0,0,0,0,1,0,0,0]] @=> int clpPat[][];
 
+// ============ SHAKER (16ths, accents on the off-16ths) AND SNARE ============
+Noise shN => HPF shHP => ADSR shEnv => Gain shG;
+7000.0 => shHP.freq;
+shEnv.set(0.5::ms, 22::ms, 0.0, 8::ms);
+0.0 => shG.gain;
+route(shG, 0.2);
+
+Noise snN => BPF snBP => ADSR snEnv => Gain snG;
+SinOsc snTone => snEnv;
+2200.0 => snBP.freq; 0.9 => snBP.Q;
+190.0 => snTone.freq; 0.35 => snTone.gain;
+snEnv.set(0.5::ms, 85::ms, 0.0, 35::ms);
+0.0 => snG.gain;
+route(snG, 0.0);
+
 // ============ RISER ============
-Noise riserN => BPF riserBP => Gain riserG => master;
+Noise riserN => BPF riserBP => Gain riserG;
 500.0 => riserBP.freq; 4.0 => riserBP.Q;
 0.0 => riserG.gain;
 500.0 => float riserFreqTarget;
+route(riserG, 0.0);
 
-SinOsc impactOsc => Gain impactG => master;
+SinOsc impactOsc => Gain impactG;
 0.0 => impactOsc.gain;
 0.0 => impactG.gain;
+route(impactG, 0.0);
 
 // ============ REVERB (4-tap, prime-ratio, cross-fed, LP darkened) ============
 // Space for pad, lead, clap, open hat and voice. Kick and bass stay dry and tight.
-Gain revSend => Gain revIn => blackhole; // send level is separate from the loop
+Gain revSend => HPF revHP => Gain revIn;
+220.0 => revHP.freq;
 0.25 => revSend.gain;
-LPF revLP; Gain revFb; Gain revOut => master;
-2600.0 => revLP.freq;
-0.42 => float revFbBase; 0.55 => float revOutBase;
+Gain revFb;
+Gain revOutL => masterL;
+Gain revOutR => masterR;
+0.42 => float revFbBase; 0.7 => float revOutBase;
 revFbBase / 2.5 => revFb.gain; // 4 taps summed: DC loop gain 4*0.17 = 0.67 (<1, stable)
-revOutBase => revOut.gain;
+revOutBase => revOutL.gain; revOutBase => revOutR.gain;
 Delay rvTap[4];
-[47.0, 67.0, 89.0, 113.0] @=> float rvMs[];
+LPF rvLP[4];
+[61.0, 89.0, 127.0, 173.0] @=> float rvMs[];
 for(0 => int i; i < 4; i++) {
-    revIn => rvTap[i] => revLP;
-    rvTap[i] => revOut;
-    200::ms => rvTap[i].max;
+    revIn => rvTap[i] => rvLP[i];
+    rvLP[i] => revFb;
+    if(i % 2 == 0) rvLP[i] => revOutL; else rvLP[i] => revOutR;
+    2600.0 => rvLP[i].freq;
+    250::ms => rvTap[i].max;
     rvMs[i]::ms => rvTap[i].delay;
 }
-revLP => revFb => revIn;
-padG => revSend; ldDry => revSend; ldDlyF => revSend; ldDlyF2 => revSend;
-clpG => revSend; ohG => revSend; voiceG => revSend;
+revFb => revIn;
+padGL => revSend; padGR => revSend; ldDry => revSend; ldWet1 => revSend; ldWet2 => revSend;
+clpG => revSend; ohG => revSend; voiceG => revSend; snG => revSend;
+
+// ============ DRUM HITS (synth, or samples layered under a quieter synth) ============
+fun void kickShred(float vel) {
+    0.0 => kickOsc.phase;
+    for(0 => int k; k < 240; k++) {
+        k / 1000.0 => float t;
+        48.0 + 150.0 * Math.exp(-t / 0.012) => kickOsc.freq;
+        vel * Math.exp(-t / 0.055) * Math.min(1.0, (k + 1) / 2.0) => kickOsc.gain;
+        1::ms => now;
+    }
+    0.0 => kickOsc.gain;
+}
+
+fun void hitKick(float v) {
+    if(useSamples) { 0 => smpKick.pos; v * 0.12 => smpKickG.gain; }
+    v * 0.85 => float a;
+    v * 0.3 => kickClick.gain;
+    if(useSamples) { a * 0.3 => a; kickClick.gain() * 0.3 => kickClick.gain; }
+    kickClickEnv.keyOn();
+    spork ~ kickShred(a);
+}
+
+fun void hitCh(float v) {
+    if(useSamples) { 0 => smpHat.pos; 0.07 + 0.09 * v => smpHatG.gain; }
+    0.035 + 0.07 * v => chG.gain;
+    if(useSamples) chG.gain() * 0.3 => chG.gain;
+    chEnv.keyOn();
+}
+
+fun void hitOh(float v) {
+    if(useSamples) { 0 => smpHatOpen.pos; 0.07 + 0.09 * v => smpHatOpenG.gain; }
+    0.055 + 0.07 * v => ohG.gain;
+    if(useSamples) ohG.gain() * 0.3 => ohG.gain;
+    ohEnv.keyOn();
+}
+
+fun void hitClap(float v) {
+    if(useSamples) { 0 => smpClap.pos; 0.18 * v => smpClapG.gain; }
+    0.28 * v => clpG.gain;
+    if(useSamples) clpG.gain() * 0.3 => clpG.gain;
+    clpEnv.keyOn();
+}
+
+fun void hitShaker(float v) {
+    0.09 * v => shG.gain;
+    shEnv.keyOn();
+}
+
+fun void hitSnare(float v) {
+    0.22 * v => snG.gain;
+    snEnv.keyOn();
+}
+
+fun void snareLater(float v) {
+    (stepDur / 2) => now;
+    hitSnare(v);
+}
+
+// ============ PAD VOICING ============
+// Closest triad voicing (one note per chord tone, closed position) to the last one
+fun void voicePad() {
+    int pc[3];
+    for(0 => int i; i < 3; i++) note(chordRoot + 2 * i, 4) % 12 => pc[i];
+    1000 => int best;
+    int pick[3];
+    for(52 => int a; a <= 71; a++) {
+        if(a % 12 != pc[0]) continue;
+        for(52 => int b; b <= 71; b++) {
+            if(b % 12 != pc[1]) continue;
+            for(52 => int c; c <= 71; c++) {
+                if(c % 12 != pc[2]) continue;
+                a => int hi; a => int lo;
+                if(b > hi) b => hi; if(b < lo) b => lo;
+                if(c > hi) c => hi; if(c < lo) c => lo;
+                if(hi - lo > 9) continue;
+                a + b + c - hi - lo => int mid;
+                iabs(lo - padVox[0]) + iabs(mid - padVox[1]) + iabs(hi - padVox[2]) => int cost;
+                if(cost < best) {
+                    cost => best;
+                    lo => pick[0]; mid => pick[1]; hi => pick[2];
+                }
+            }
+        }
+    }
+    if(best < 1000) for(0 => int i; i < 3; i++) pick[i] => padVox[i];
+}
+
+fun int chordTone(int m) {
+    for(0 => int i; i < 3; i++) if(note(chordRoot + 2 * i, 0) % 12 == m % 12) return 1;
+    return 0;
+}
+
+// ============ LEAD DEGREE (variation applied on read) ============
+fun int leadDeg(int ps, int rep) {
+    motif[ps] => int deg;
+    if(deg == REST) return REST;
+    // Rep 1 drops a note, never the resolution
+    if(rep == 1 && ps < 56 && (seed + ps + phraseRepeat * 3) % 5 == 0) return REST;
+    // On the beat, land on a chord tone (root/3rd/5th of the current chord)
+    if(ps % 4 == 0) {
+        scales[scaleType].cap() => int n;
+        deg - floorDiv(deg, n) * n => int rel;
+        if(rel == 1 || rel == 3 || rel == 5) deg - 1 => deg;
+        else if(rel == 6) deg + 1 => deg;
+    }
+    return deg;
+}
+
+fun void boom() {
+    0.5 => impactG.gain;
+    45.0 => impactOsc.freq;
+    0.9 => impactOsc.gain;
+}
+
+// ============ FX / INTRO PER-STEP ============
+fun void applyFx(int s) {
+    20.0 => float hp;
+    if(introActive) {
+        Math.min(1.0, (introBar * 16 + s) / (introLen * 16.0)) => float q;
+        3500.0 * (1.0 - q) * (1.0 - q) + 20.0 => hp;
+        if(introBar < introLen) {
+            0.70 => ldDlyFb1.gain;
+            dWet1Base * 1.3 => ldWet1.gain;
+            revOutBase * 1.6 => revOutL.gain;
+            revOutBase * 1.6 => revOutR.gain;
+        } else {
+            dFb1Base => ldDlyFb1.gain;
+            dWet1Base => ldWet1.gain;
+            revFbBase / 2.5 => revFb.gain;
+            revOutBase => revOutL.gain;
+            revOutBase => revOutR.gain;
+        }
+    } else if(buildBar >= 0) {
+        20.0 + buildP * buildP * 1800.0 => hp;
+    } else if(fxType > 0) {
+        ((fxBar - 1) * 16 + s + 1) / (fxLen * 16.0) => float p;
+        if(fxType == 1) {
+            20.0 + p * p * 2500.0 => hp;
+        } else if(fxType == 2) {
+            (revFbBase + p * 0.15) / 2.5 => revFb.gain; // peak DC loop gain 0.91
+            revOutBase + p * 0.6 => float ro;
+            ro => revOutL.gain; ro => revOutR.gain;
+            1.6 + p * 3.0 => float pq;
+            setPadQ(pq);
+        } else {
+            dFb1Base + p * 0.35 => ldDlyFb1.gain;
+            dWet1Base + p * 0.15 => ldWet1.gain;
+        }
+    } else {
+        0.9968 => float k;
+        revFb.gain() * k + (revFbBase / 2.5) * (1.0 - k) => revFb.gain;
+        revOutL.gain() * k + revOutBase * (1.0 - k) => float ro;
+        ro => revOutL.gain; ro => revOutR.gain;
+        padFL.Q() * k + 1.6 * (1.0 - k) => float pq;
+        setPadQ(pq);
+        ldDlyFb1.gain() * k + dFb1Base * (1.0 - k) => ldDlyFb1.gain;
+        ldWet1.gain() * k + dWet1Base * (1.0 - k) => ldWet1.gain;
+    }
+    hp => hpfTarget;
+}
+
+// ============ CONTROL RATE (1 ms) ============
+fun float decayPerMs(float f) { return Math.pow(f, 1.0 / SUBMS); }
+fun float followPerMs(float k) { return 1.0 - Math.pow(1.0 - k, 1.0 / SUBMS); }
+
+fun void control() {
+    Math.exp(-1.0 / 180.0) => float ldEnvDecay;
+    decayPerMs(0.86) => float bassDecay;
+    decayPerMs(0.93) => float bassFiltDecay;
+    followPerMs(0.20) => float bassFiltFollow;
+    0.0001 / SUBMS => float driftRate;
+    decayPerMs(0.97) => float impactGainDecay;
+    decayPerMs(0.998) => float impactFreqDecay;
+    followPerMs(0.05) => float riserFollow;
+    followPerMs(0.015) => float padFiltFollow;
+    decayPerMs(0.9997) => float padFiltDecay;
+    followPerMs(0.01) => float padGainFollow;
+    followPerMs(0.02) => float masterFollow;
+    1.0 - Math.exp(-1.0 / 40.0) => float hpfFollow;
+
+    while(true) {
+        // Bass: 3 ms attack, then pluck decay; filter env falls to a low resting value
+        if(bassAtk) {
+            bassEnv + (bassPeak - bassEnv) * 0.4 => bassEnv;
+            if(bassEnv > bassPeak * 0.97) 0 => bassAtk;
+        } else {
+            bassEnv * bassDecay => bassEnv;
+        }
+        bassEnv * 0.13 => bassG.gain;
+        bassEnv * 0.16 => bassSub.gain;
+        bassFiltEnv * bassFiltDecay + bassRest * (1.0 - bassFiltDecay) => bassFiltEnv;
+        bassF.freq() + (bassFiltEnv - bassF.freq()) * bassFiltFollow => bassF.freq;
+        bassDriftPhase + driftRate => bassDriftPhase;
+        1.0 => float k;
+        if(bassSlide) 0.15 => k;
+        bassFreqC + (bassFreqT - bassFreqC) * k => bassFreqC;
+        bassSubC + (bassSubT - bassSubC) * k => bassSubC;
+        bassFreqC => bassOsc1.freq;
+        bassFreqC * (1.003 + Math.sin(bassDriftPhase) * 0.001) => bassOsc2.freq;
+        bassSubC => bassSub.freq;
+
+        if(impactG.gain() > 0.01) {
+            impactG.gain() * impactGainDecay => impactG.gain;
+            impactOsc.freq() * impactFreqDecay => impactOsc.freq;
+        } else {
+            0.0 => impactG.gain;
+            0.0 => impactOsc.gain;
+        }
+
+        riserBP.freq() + (riserFreqTarget - riserBP.freq()) * riserFollow => riserBP.freq;
+
+        ldFiltEnvV * ldEnvDecay => ldFiltEnvV;
+        ldFiltBase + ldFiltEnvV => ldF.freq;
+        ldModHz * (0.3 + 0.7 * ldFiltEnvV / ldFiltPeakV) => ldMod.gain;
+        ldDriftPhase + driftRate => ldDriftPhase;
+        ldFreq * (1.003 + Math.sin(ldDriftPhase) * 0.001) => ldSaw2.freq;
+
+        // Pad filter LFO rate follows the arrangement and the phrase position
+        0.003 / SUBMS => float padLfoRate;
+        if(arrLevel >= 3) padLfoRate * 1.5 => padLfoRate;
+        if(phraseBar % 4 == 2) padLfoRate * 1.3 => padLfoRate;
+        if(phraseBar >= 12) padLfoRate * 0.7 => padLfoRate;
+        padLfoPhase + padLfoRate => padLfoPhase;
+        Math.sin(padLfoPhase) * 250.0 => float padLfoMod;
+        padFreqCur + ((padFiltTarget + padLfoMod) - padFreqCur) * padFiltFollow => padFreqCur;
+        padFreqCur => padFL.freq;
+        padFreqCur => padFR.freq;
+        if(padFiltTarget > 400.0) padFiltTarget * padFiltDecay => padFiltTarget;
+        padGainCur + (padGainTarget - padGainCur) * padGainFollow => padGainCur;
+        padGainCur => padGL.gain;
+        padGainCur => padGR.gain;
+        padDriftPhase + driftRate => padDriftPhase;
+        padRootFreq * (1.0 + Math.sin(padDriftPhase) * 0.002) => padOsc4.freq;
+
+        hpfCur + (hpfTarget - hpfCur) * hpfFollow => hpfCur;
+        setHPF(hpfCur);
+
+        masterGain + (masterTarget - masterGain) * masterFollow => masterGain;
+        masterGain * volume * OUT_TRIM => float mg;
+        mg => masterL.gain;
+        mg => masterR.gain;
+
+        1::ms => now;
+    }
+}
+spork ~ control();
 
 // ============ STATE FILE READER ============
 fun void readState() {
@@ -432,73 +813,46 @@ fun void readState() {
            (musicSig < 0 || phraseBar == 15 || masterTarget < 0.01)) {
             newSig => musicSig;
             Math.srandom(newSeed * 7919 + newKey * 31 + newScale + 1);
-        newKey % 12 => key;
-        newScale % 4 => scaleType;
-        progsAll[scaleType] @=> progs;
-        newSeed % 256 => seed;
-        newSeed % 2 => variant;
-        seed % progs.cap() => progIdx;
-        -1 => phraseBar; // the advance below lands it on bar 0
-        0 => chordIdx;
-        0 => phraseRepeat;
-        for(0 => int ci; ci < 4; ci++) -1 => chordSub[ci];
-        progs[progIdx][0] => chordRoot;
-        generateMotif();
+            newKey % 12 => key;
+            newScale % 4 => scaleType;
+            progsAll[scaleType] @=> progs;
+            newSeed % 256 => seed;
+            seed % progs.cap() => progIdx;
+            -1 => phraseBar; // the advance below lands it on bar 0
+            0 => chordIdx;
+            0 => phraseRepeat;
+            for(0 => int ci; ci < 4; ci++) -1 => chordSub[ci];
+            progs[progIdx][0] => chordRoot;
+            generateMotif();
         }
 
         if(newTs != lastEventTs && newTs > 0) {
             newTs => lastEventTs;
 
-            if(transition == 0 && energy >= 1) {
-                if(newEnergy >= 3 && energy < 3) {
-                    2 => transition;
-                    3 => transitionBars;
-                    0 => transitionStep;
-                } else if(newEnergy >= 2 && newEnergy > energy) {
-                    2 => transition;
-                    2 => transitionBars;
-                    0 => transitionStep;
-                } else if(newEnergy == 0) {
-                    4 => transition;
-                    2 => transitionBars;
-                    0 => transitionStep;
-                } else if(newEnergy < energy && energy >= 2) {
-                    4 => transition;
-                    1 => transitionBars;
-                    0 => transitionStep;
-                }
-            }
-
-            newEnergy => energy;
-            if(energy > 3) 3 => energy;
-            if(energy < 0) 0 => energy;
+            if(newEnergy > 3) 3 => newEnergy;
+            if(newEnergy < 0) 0 => newEnergy;
             0 => barsSinceEvent;
 
-            // Goa intro: HPF starts very high, big sweep down
+            // Goa intro: HPF starts very high, long sweep down (about half of the returns)
             if(masterTarget < 0.01 && newEnergy >= 2) {
-                if((seed + newSeed) % 2 == 0) {
+                if(newTs % 2 == 0) {
                     1 => introActive;
                     0 => introBar;
-                    if((seed * 3 + newSeed) % 2 == 0) 4 => introLen;
-                    else 8 => introLen;  // goa intros are long
-                    3500.0 => fxHPF.freq;
+                    if((newTs / 2) % 2 == 0) 4 => introLen;
+                    else 8 => introLen;
+                    3500.0 => hpfTarget;
+                    3500.0 => hpfCur;
                 }
             }
 
+            // A running tune changes energy on the next 4-bar boundary; from silence at once
+            if(masterTarget < 0.01 || energy == 0) { newEnergy => energy; -1 => pendEnergy; }
+            else newEnergy => pendEnergy;
             1.0 => masterTarget;
-
-            if(energy >= 2) {
-                0.10 => ldDry.gain;
-                0.10 => clpG.gain;
-            } else {
-                0.0 => ldAmpTarget;
-                0.0 => clpG.gain;
-            }
         }
     }
 }
 
-// ============ MAIN SEQUENCER ============
 // ============ NOW PLAYING (read by the Claude Code mod) ============
 fun void writeNow() {
     if(nowPath == "") return;
@@ -527,7 +881,7 @@ fun void writeNow() {
     nf.write("bpm " + (BPM $ int) + "\n");
     nf.write("tick " + stepCount + "\n");
     nf.write("energy " + energy + "\n");
-    nf.write("key " + key + "\n");
+    nf.write("key " + (keyEff % 12) + "\n");
     nf.write("seed " + seed + "\n");
     nf.write("scale " + sc + "\n");
     nf.write("prog " + pr + "\n");
@@ -541,6 +895,7 @@ fun void writeNow() {
     nf.close();
 }
 
+// ============ MAIN SEQUENCER ============
 while(true) {
     stepCount % 16 => int s;
     if(s == 1) writeNow(); // after the bar boundary settled
@@ -555,24 +910,12 @@ while(true) {
         }
         barsSinceEvent + 1 => barsSinceEvent;
 
-        if(transition > 0) {
-            transitionBars - 1 => transitionBars;
-            if(transitionBars <= 0) {
-                if(transition == 2) {
-                    3 => transition;
-                    1 => transitionBars;
-                } else {
-                    0 => transition;
-                    0 => riserG.gain;
-                }
-            }
-        }
-
         phraseBar + 1 => phraseBar;
         if(phraseBar >= 16) {
             0 => phraseBar;
             phraseRepeat + 1 => phraseRepeat;
             for(0 => int ci; ci < 4; ci++) -1 => chordSub[ci];
+            setArrangement();
             // Goa chord sub: swap one non-tonic chord for another real triad of the
             // mode (e.g. bII -> bvii in phrygian) — a surprise that stays in key
             if(phraseRepeat % 3 == 2 && energy >= 2) {
@@ -582,57 +925,51 @@ while(true) {
                 if(sd == progs[progIdx][subIdx]) gd[(seed + phraseRepeat + 1) % gd.cap()] => sd;
                 sd => chordSub[subIdx];
             }
-            // NEW PHASE: every 4 phrase repeats, shift to a new section
-            if(phraseRepeat % 4 == 0 && phraseRepeat > 0 && energy >= 1 && transition == 0) {
-                (seed + phraseRepeat * 7 + 31) % 256 => seed;
-                seed % progs.cap() => progIdx;
-                seed % scales.cap() => scaleType;
-                progsAll[scaleType] @=> progs;
-                progs[progIdx][0] => chordRoot;
-                generateMotif();
-                4 => transition;
-                2 => transitionBars;
-                0 => transitionStep;
-                <<< "Beatpilot [goa]: new phase" >>>;
-                // Voice trigger on new phase — guaranteed cinematic moment
-                if(voiceCount > 0 && voiceCooldown == 0) {
-                    (seed + phraseRepeat) % voiceCount => int vIdx;
-                    if(vIdx == voiceLastIdx && voiceCount > 1) (vIdx + 1) % voiceCount => vIdx;
-                    vIdx => voiceLastIdx;
-                    0 => voices[vIdx].pos;
-                    32 => voiceCooldown;
-                }
-            }
         }
         phraseBar / 4 => chordIdx;
         if(chordIdx >= progs[progIdx].cap()) 0 => chordIdx;
         progs[progIdx][chordIdx] => chordRoot;
         if(chordSub[chordIdx] >= 0) chordSub[chordIdx] => chordRoot;
 
-        if(barsSinceEvent > 6 && energy > 0 && transition == 0) {
+        if(pendEnergy >= 0 && phraseBar % 4 == 0) {
+            if(pendEnergy > energy && pendEnergy >= 3) boom();
+            pendEnergy => energy;
+            -1 => pendEnergy;
+        }
+        if(barsSinceEvent > 6 && energy > 0 && phraseBar % 4 == 0) {
             energy - 1 => energy;
             0 => barsSinceEvent;
-            if(energy < 2) {
-                0.0 => ldAmpTarget;
-                0.0 => clpG.gain;
-            }
         }
 
-        if(barsSinceEvent > 10 && energy == 0 && transition == 0) {
+        if(barsSinceEvent > 10 && energy == 0) {
             0.0 => masterTarget;
         }
 
+        if(energy < 2 || !motifGenerated) { 3 => curDrum; 1 => curBass; }
+        else { drumLv[phraseBar] => curDrum; bassGate[phraseBar] => curBass; }
+
         0 => drumFill;
-        if(energy >= 1 && motifGenerated) {
+        if(energy >= 1 && motifGenerated && (curDrum == 2 || curDrum == 3)) {
             if(phraseBar == 15) 2 => drumFill;
             else if(phraseBar % 4 == 3) 1 => drumFill;
         }
 
+        // The drop: bar 0 of the pass after the breakdown
+        if(phraseBar == 0 && phraseRepeat % 5 == 3 && energy >= 2) boom();
+
         // Voice cooldown decay
         if(voiceCooldown > 0) voiceCooldown - 1 => voiceCooldown;
 
+        if(voiceCount > 0 && voiceCooldown == 0 && energy >= 2 && phraseBar == 0 && phraseRepeat % 5 == 2) {
+            (seed + phraseRepeat) % voiceCount => int vIdx;
+            if(vIdx == voiceLastIdx && voiceCount > 1) (vIdx + 1) % voiceCount => vIdx;
+            vIdx => voiceLastIdx;
+            0 => voices[vIdx].pos;
+            32 => voiceCooldown;
+        }
+
         // Voice trigger at breakdown bar (bar 12) — ~40% chance when energy >= 2
-        if(voiceCount > 0 && voiceCooldown == 0 && energy >= 2 && phraseBar == 12 && transition == 0) {
+        if(voiceCount > 0 && voiceCooldown == 0 && energy >= 2 && phraseBar == 12 && curDrum != 4) {
             (seed * 11 + phraseRepeat * 3 + stepCount / 256) % 5 => int vRoll;
             if(vRoll < 2) {
                 (seed * 7 + phraseRepeat + stepCount / 512) % voiceCount => int vIdx;
@@ -643,27 +980,16 @@ while(true) {
             }
         }
 
-        // INTRO: long sweeping filter open
         if(introActive) {
             introBar + 1 => introBar;
-            if(introBar > introLen) {
-                0 => introActive;
-                20.0 => fxHPF.freq;
-                0.55 => ldDlyFb.gain;
-                0.10 => ldDly1.gain;
-            } else {
-                introBar $ float / introLen $ float => float p;
-                3500.0 * (1.0 - p) * (1.0 - p) + 20.0 => fxHPF.freq;
-                0.70 => ldDlyFb.gain;
-                0.14 => ldDly1.gain;
-            }
+            if(introBar > introLen) 0 => introActive;
         }
 
         // FX moments
-        if(fxType == 0 && energy >= 2 && motifGenerated && phraseBar == 12 && transition == 0 && !introActive) {
+        if(fxType == 0 && energy >= 2 && motifGenerated && phraseBar == 12 && curDrum != 4 && !introActive) {
             (seed * 7 + stepCount / 320) % 5 => int fxRoll;
-            if(fxRoll <= 2) {
-                fxRoll + 1 => fxType;
+            if(fxRoll < 2) {
+                1 + (seed / 3 + phraseRepeat) % 3 => fxType;
                 0 => fxBar;
                 4 => fxLen;
             }
@@ -672,172 +998,113 @@ while(true) {
             fxBar + 1 => fxBar;
             if(fxBar > fxLen) {
                 0 => fxType; 0 => fxBar;
-            } else {
-                fxBar $ float / fxLen $ float => float p;
-                if(fxType == 1) {
-                    20.0 + p * p * 2500.0 => fxHPF.freq;
-                } else if(fxType == 2) {
-                    // Reverb wash: everything gets spacious, pad resonance rises
-                    (revFbBase + p * 0.15) / 2.5 => revFb.gain; // peak DC loop gain 0.91
-                    revOutBase + p * 0.6 => revOut.gain;
-                    1.6 + p * 3.0 => padF.Q;
-                } else if(fxType == 3) {
-                    0.55 + p * 0.35 => ldDlyFb.gain;
-                    0.10 + p * 0.06 => ldDly1.gain;
-                }
             }
         }
-        if(fxType == 0 && !introActive) {
-            if(padF.Q() > 1.7) padF.Q() * 0.92 + 1.6 * 0.08 => padF.Q;
-            revFb.gain() * 0.95 + (revFbBase / 2.5) * 0.05 => revFb.gain;
-            revOut.gain() * 0.95 + revOutBase * 0.05 => revOut.gain;
-            if(ldDlyFb.gain() > 0.56) ldDlyFb.gain() * 0.95 + 0.55 * 0.05 => ldDlyFb.gain;
-            if(ldDly1.gain() > 0.105) ldDly1.gain() * 0.93 + 0.10 * 0.07 => ldDly1.gain;
-        }
     }
 
-    transitionStep + 1 => transitionStep;
-
-    0 => int kickMuted;
-    0 => int hatFill;
-
-    if(transition == 2) {
-        1 => kickMuted;
-        0.07 + transitionStep * 0.0005 => float rGain;
-        if(rGain > 0.13) 0.13 => rGain;
-        rGain => riserG.gain;
-        500.0 + transitionStep * 90.0 => riserFreqTarget;
-        if(riserFreqTarget > 14000.0) 14000.0 => riserFreqTarget;
-        if(transitionBars <= 1 && s >= 8) 1 => hatFill;
-    } else if(transition == 3) {
-        0 => transition;
-        0 => riserG.gain;
-        0.5 => impactG.gain;
-        45.0 => impactOsc.freq;
-        0.9 => impactOsc.gain;
-        if(s == 0) {
-            0.0 => kickPh;
-            1.0 => kickOsc.gain;
-            kickClickEnv.keyOn();
-        }
-    } else if(transition == 4) {
-        1 => kickMuted;
-        300.0 => bassFiltTarget;
-        500.0 => ldFiltTarget;
-        0.0 => ldAmpTarget;
+    -1 => buildBar;
+    0.0 => buildP;
+    if(energy >= 2 && motifGenerated && curDrum == 4) {
+        phraseBar - 12 => buildBar;
+        (buildBar * 16 + s) / 64.0 => buildP;
     }
+    applyFx(s);
+
+    // ---- BUILD: kick out, hat and clap roll, riser ----
+    if(buildBar >= 0) {
+        0.04 + 0.09 * buildP => riserG.gain;
+        500.0 + buildP * 9500.0 => riserFreqTarget;
+        0.25 + 0.6 * buildP => float bv;
+        if((buildBar == 0 && s % 4 == 2) || (buildBar == 1 && s % 2 == 0) || buildBar >= 2) hitCh(bv + jitter(seed * 7919 + stepCount * 31 + 2));
+        if(buildBar == 2 && s % 4 == 0) hitClap(0.15 + 0.5 * buildP);
+        if(buildBar == 3) {
+            0.25 + 0.7 * ((s + 1) / 16.0) => float sv;
+            if(s < 8) hitSnare(sv);
+            else { hitSnare(sv); spork ~ snareLater(sv * 0.9); }
+        }
+    } else {
+        0.0 => riserG.gain;
+    }
+    600.0 + (buildBar >= 0) * buildP * 2400.0 => bassRest;
+
+    (seed + phraseBar * 7) % 8 => int drumVar;
+    if(energy < 2 || curDrum < 1 || curDrum > 3) -1 => drumVar;
+    (drumVar >= 0 && drumVar < 3 && s == 13) => int hatHole;
 
     // ---- KICK ----
-    if(!kickMuted && kPat[energy][s]) {
-        0.0 => kickPh;
-        ((seed * 17 + stepCount) % 100 - 50) / 1000.0 => float velDrift;
-        0.5 + 0.5 * (kickVel[s] + velDrift) => float kVel;
-        if(useSamples) {
-            0 => smpKick.pos;
-            kVel * 0.12 => smpKickG.gain;
-        }
-        kVel * 0.85 => kickOsc.gain;
-        kVel * 0.3 => kickClick.gain;
-        if(useSamples) { kickOsc.gain() * 0.3 => kickOsc.gain; kickClick.gain() * 0.3 => kickClick.gain; }
-        kickClickEnv.keyOn();
+    if((curDrum == 2 || curDrum == 3) && kPat[energy][s]) {
+        0.5 + 0.5 * (kickVel[s] + jitter(seed * 7919 + stepCount * 31 + 1)) => float kVel;
+        hitKick(kVel);
+        0 => bassAtk;
         bassEnv * 0.15 => bassEnv; // sidechain: the kick owns the low end
     }
 
     // ---- HATS ----
-    if(hatFill) {
-        (s $ float) / 16.0 => float fillVel;
-        if(useSamples) { 0 => smpHat.pos; 0.08 + 0.10 * fillVel => smpHatG.gain; }
-        0.03 + 0.07 * fillVel => chG.gain;
-        if(useSamples) chG.gain() * 0.3 => chG.gain;
-        chEnv.keyOn();
-        if(s % 2 == 0) {
-            if(useSamples) { 0 => smpHatOpen.pos; 0.08 => smpHatOpenG.gain; }
-            ohEnv.keyOn();
-        }
-    } else {
-        if(chPat[energy][s]) {
-            if(useSamples) { 0 => smpHat.pos; 0.07 + 0.09 * hatVel[s] => smpHatG.gain; }
-            0.025 + 0.05 * hatVel[s] => chG.gain;
-            if(useSamples) chG.gain() * 0.3 => chG.gain;
-            chEnv.keyOn();
-        }
-        if(ohPat[energy][s]) {
-            if(useSamples) { 0 => smpHatOpen.pos; 0.08 + 0.09 * hatVel[s] => smpHatOpenG.gain; }
-            0.04 + 0.05 * hatVel[s] => ohG.gain;
-            if(useSamples) ohG.gain() * 0.3 => ohG.gain;
-            ohEnv.keyOn();
-        }
+    if(curDrum >= 1 && curDrum <= 3) {
+        if(chPat[energy][s] && !hatHole) hitCh(hatVel[s] + jitter(seed * 7919 + stepCount * 31 + 2));
+        if(ohPat[energy][s]) hitOh(hatVel[s] + jitter(seed * 7919 + stepCount * 31 + 3));
     }
 
-    // ---- CLAP ----
-    if(clpPat[energy][s]) {
-        if(useSamples) { 0 => smpClap.pos; 0.18 => smpClapG.gain; }
-        0.28 => clpG.gain;
-        clpEnv.keyOn();
+    // ---- SHAKER ----
+    if(energy >= 2 && curDrum >= 1 && curDrum <= 3) {
+        if(s % 2 == 1) hitShaker(0.8 + jitter(seed * 7919 + stepCount * 31 + 5));
+        else hitShaker(0.35 + jitter(seed * 7919 + stepCount * 31 + 6));
+    }
+
+    // ---- CLAP, with a snare under it at energy 3 ----
+    if(curDrum == 3 && clpPat[energy][s]) {
+        hitClap(1.0);
+        if(energy >= 3) hitSnare(0.8);
     }
 
     // ---- DRUM MICRO-VARIATION ----
-    if(energy >= 2) {
-        (seed + phraseBar * 7) % 8 => int drumVar;
-        if(drumVar < 3 && s == 11 && !chPat[energy][s]) {
-            0.025 => chG.gain;
-            chEnv.keyOn();
-        }
-        if(drumVar >= 6 && s == 5 && !ohPat[energy][s]) {
-            0.02 => ohG.gain;
-            ohEnv.keyOn();
-        }
-    }
+    // The hat grid is full, so the variation is a hole in the closed hats or a ghost clap
+    if(curDrum == 3 && drumVar >= 6 && s == 7) hitClap(0.2);
 
     // ---- DRUM FILL ----
     if(drumFill > 0 && energy >= 1) {
         if(drumFill == 2) {
-            if(s >= 2 && !chPat[energy][s]) {
-                0.03 + (s $ float) / 16.0 * 0.06 => chG.gain;
-                chEnv.keyOn();
-            }
-            if(s >= 8 && s % 2 == 0) {
-                0.04 + (s $ float) / 16.0 * 0.05 => clpG.gain;
-                clpEnv.keyOn();
-            }
-            if(s >= 12) {
-                0.04 + (s - 12) / 4.0 * 0.05 => ohG.gain;
-                ohEnv.keyOn();
-            }
+            if(s >= 2 && !chPat[energy][s]) hitCh(0.3 + (s $ float) / 16.0 * 0.6);
+            if(s >= 8 && s % 2 == 0 && !clpPat[energy][s]) hitClap(0.15 + (s $ float) / 16.0 * 0.25);
+            if(s >= 12 && !ohPat[energy][s]) hitOh(0.3 + (s - 12) / 4.0 * 0.5);
         } else {
-            if(s >= 12 && !chPat[energy][s]) {
-                0.04 + (s - 12) / 4.0 * 0.05 => chG.gain;
-                chEnv.keyOn();
-            }
+            if(s >= 12 && !chPat[energy][s]) hitCh(0.3 + (s - 12) / 4.0 * 0.5);
         }
     }
 
     // ---- ARRANGEMENT ----
-    0 => int arrLevel;
+    0 => arrLevel;
     if(motifGenerated) arrangement[phraseBar] => arrLevel;
     if(energy < 2) { if(arrLevel > 1) 1 => arrLevel; }
 
-    // ---- ACID BASS (rolling 16ths with per-note envelope = squelch) ----
-    if(transition != 4 && energy >= 1 && arrLevel >= 1 && motifGenerated) {
-        bassLine[phraseStep % PHRASE_LEN] => int bDeg;
+    // ---- ACID BASS (rolling 16ths, 303-style accents and slides) ----
+    if(energy >= 1 && arrLevel >= 1 && curBass && motifGenerated) {
+        phraseStep % PHRASE_LEN => int bs;
+        bassLine[bs] => int bDeg;
         if(bDeg != REST) {
-            // Chord root folded into the psy-bass register (MIDI 31-45, G1-A2)
-            note(chordRoot, 3) => int rootMidi;
+            // Tonic pedal while the tonic is a chord tone, otherwise the chord root
+            chordRoot => int bRoot;
+            if(chordRoot == 3 || chordRoot == 5) 0 => bRoot;
+            // Folded into the psy-bass register (MIDI 31-45, G1-A2)
+            note(bRoot, 3) => int rootMidi;
             while(rootMidi > 45) rootMidi - 12 => rootMidi;
             while(rootMidi < 31) rootMidi + 12 => rootMidi;
-            rootMidi + note(chordRoot + bDeg, 3) - note(chordRoot, 3) => int bassMidi;
-            Std.mtof(bassMidi) => float bf;
-            bf => bassOsc1.freq;
-            bf * 1.003 => bassOsc2.freq;  // detune for thickness
+            rootMidi + note(bRoot + bDeg, 3) - note(bRoot, 3) => int bassMidi;
+            bassSld[bs] => bassSlide;
+            Std.mtof(bassMidi) => bassFreqT;
             bassMidi => int subMidi;
             while(subMidi > 43) subMidi - 12 => subMidi;
-            Std.mtof(subMidi) => bassSub.freq;
-            // Trigger envelope: amplitude pluck + filter sweep
-            1.0 => bassEnv;
-            if(phraseStep % 4 == 1) 0.8 => bassEnv; // first 16th after the kick, softer
+            Std.mtof(subMidi) => bassSubT;
+            if(bassFreqC < 1.0) { bassFreqT => bassFreqC; bassSubT => bassSubC; }
+            if(bassAcc[bs]) 1.0 => bassPeak; else 0.8 => bassPeak;
+            if(phraseStep % 4 == 1) bassPeak * 0.85 => bassPeak; // first 16th after the kick, softer
+            1 => bassAtk;
             // Acid "knob": a slow 32-bar sweep a producer would ride by hand
             0.6 + 0.4 * Math.sin(stepCount * 2.0 * Math.PI / 512.0) => float acid;
             if(energy >= 3) acid * 1.2 => acid;
+            if(energy >= 3 && arrLevel < 3) acid * 1.35 => acid; // acid answers while the lead rests
+            if(bassAcc[bs]) acid * 1.4 => acid;
+            if(buildBar >= 0) acid * (1.0 + 1.5 * buildP) => acid;
             if(phraseStep >= 32 && phraseStep < 48) {
                 (1800.0 + Math.random2f(0.0, 1200.0)) * acid => bassFiltEnv;
             } else if(phraseStep % 4 == 3) {
@@ -849,17 +1116,13 @@ while(true) {
     }
 
     // ---- PAD ----
-    if(transition != 4 && s == 0 && arrLevel >= 2) {
-        // Stacked thirds in the 7-note mode = a real triad; voice-led root offset
-        chordOffset() => int pRoot;
-        pRoot + 2 => int pDeg2;
-        pRoot + 4 => int pDeg3;
-        Std.mtof(note(pRoot, 4)) => padOsc1.freq;
-        Std.mtof(note(pDeg2, 4)) => padOsc2.freq;
-        Std.mtof(note(pDeg3, 4)) => padOsc3.freq;
-        padOsc1.freq() * 0.998 => padOsc1.freq;
-        padOsc3.freq() * 1.002 => padOsc3.freq;
-        Std.mtof(note(pRoot, 4)) * 1.0025 => padRootFreq;
+    if(s == 0 && arrLevel >= 2) {
+        voicePad();
+        Std.mtof(padVox[0]) => float f0;
+        f0 * 0.998 => padOsc1.freq;
+        Std.mtof(padVox[1]) => padOsc2.freq;
+        Std.mtof(padVox[2]) * 1.002 => padOsc3.freq;
+        f0 * 1.0025 => padRootFreq;
         phraseBar % 4 => int barInChord;
         if(barInChord < 2) 0.04 => padGainTarget;
         else if(barInChord == 2) 0.08 => padGainTarget;
@@ -870,54 +1133,68 @@ while(true) {
         0.0 => padGainTarget;
     }
 
-    // ---- LEAD (psychedelic FM) ----
-    if(transition != 4 && motifGenerated && arrLevel >= 3) {
-        motif[phraseStep % PHRASE_LEN] => int deg;
+    // ---- LEAD (saw + FM through an enveloped resonant filter) ----
+    if(ldGate > 0) {
+        ldGate - 1 => ldGate;
+        if(ldGate == 0) ldEnv.keyOff();
+    }
+    if(motifGenerated && arrLevel >= 3) {
         phraseBar / 4 => int motifRep;
-        // Variation changes on every pass of the 16-bar phrase too, so the line
-        // develops over minutes instead of repeating identically
-        if(motifRep == 1 && (seed + phraseStep + phraseRepeat * 3) % 5 == 0) REST => deg;
-        if(motifRep == 3 && deg != REST && phraseStep % 8 == (2 + 4 * (phraseRepeat % 2))) deg - 1 => deg;
+        leadDeg(phraseStep, motifRep) => int deg;
+        0 => int approach;
+        // Rep 3: an approach note a step below the next on-beat target
+        if(motifRep == 3 && deg == REST && phraseStep % 4 == 3 && phraseStep < 63) {
+            leadDeg(phraseStep + 1, motifRep) => int tgt;
+            if(tgt != REST && ((phraseStep + 1) / 4 + phraseRepeat) % 3 == 0) { tgt - 1 => deg; 1 => approach; }
+        }
         if(deg != REST) {
-            // On the beat, land on a chord tone (root/3rd/5th of the current
-            // chord); passing tones live on the 16ths in between
-            if(phraseStep % 4 == 0) {
-                ((deg % 7) + 7) % 7 => int rel;
-                if(rel == 1 || rel == 3 || rel == 5) deg - 1 => deg;
-                else if(rel == 6) deg + 1 => deg;
-            }
             // No modulo fold: keep the contour, transpose toward the nearest root
             deg + chordOffset() => deg;
             5 => int ldOct;
-            if(key >= 6) 4 => ldOct; // keep high keys out of the shrill zone
-            if(motifRep == 2 && phraseStep >= 32 && phraseStep < 48 && phraseRepeat % 2 == 0) ldOct + 1 => ldOct;
+            if(keyEff % 12 >= 6) 4 => ldOct; // keep high keys out of the shrill zone
+            // Rep 2: the bar-3 peak note alone jumps an octave
+            if(motifRep == 2 && phraseStep == peakStep && (seed + phraseRepeat) % 3 != 0) ldOct + 1 => ldOct;
             note(deg, ldOct) => int ldMidi;
-            Std.mtof(ldMidi) => float lf;
-            lf => ldOsc.freq;
-            lf * 1.005 => ldOsc2.freq;  // detune partner
+            // A non-chord tone must be a step from the last note, or it becomes a chord tone
+            if(!approach && !chordTone(ldMidi) && lastLdMidi > 0 && iabs(ldMidi - lastLdMidi) > 2) {
+                [1, -1, 2, -2] @=> int tries[];
+                for(0 => int k; k < 4; k++) {
+                    if(chordTone(note(deg + tries[k], ldOct))) {
+                        deg + tries[k] => deg;
+                        note(deg, ldOct) => ldMidi;
+                        break;
+                    }
+                }
+            }
+            ldMidi => lastLdMidi;
+            Std.mtof(ldMidi) => ldFreq;
+            ldFreq => ldSaw1.freq;
+            ldFreq => ldOsc.freq;
+            ldFreq * 1.005 => ldOsc2.freq;
             // FM mod ratio: 3:2 (bell-like) or 2:1 (warm) — varies per rep for color
-            if(motifRep == 0) lf * 2.0 => ldMod.freq;
-            else if(motifRep == 1) lf * 3.0 => ldMod.freq;
-            else if(motifRep == 2) lf * 1.5 => ldMod.freq;
-            else lf * 4.0 => ldMod.freq;
-            // Mod depth: high = psychedelic edge
-            150.0 + Math.random2f(0.0, 80.0) => ldModDepthTarget;
+            ldFreq * 2.0 => float modF;
+            if(motifRep == 1) ldFreq * 3.0 => modF;
+            else if(motifRep == 2) ldFreq * 1.5 => modF;
+            else if(motifRep == 3) ldFreq * 4.0 => modF;
+            modF => ldMod.freq;
+            2.5 * modF => ldModHz;
             phraseStep % 16 => int localStep;
             0.05 => float ldVel;
             if(localStep % 4 == 0) 0.10 => ldVel;
             else if(localStep % 2 == 0) 0.07 => ldVel;
             if(phraseStep >= 32 && phraseStep < 48) ldVel * 1.3 => ldVel;
             if(phraseStep >= 48) ldVel * 0.7 => ldVel;
-            // Lead filter: opens on the climb in bar 3
-            if(phraseStep >= 32 && phraseStep < 48) {
-                3500.0 + Math.random2f(0.0, 1500.0) => ldFiltTarget;
-            } else {
-                1500.0 + Math.random2f(0.0, 800.0) => ldFiltTarget;
-            }
-            ldVel * 1.6 => ldAmpTarget; // lead sits ~4dB higher: it carries the track
+            ldVel * 1.7 => ldDry.gain;
+            // The filter opens on the climb in bar 3
+            if(phraseStep >= 32 && phraseStep < 48) { 1500.0 => ldFiltBase; 5500.0 + Math.random2f(0.0, 1500.0) => ldFiltPeakV; }
+            else { 900.0 => ldFiltBase; 3000.0 + Math.random2f(0.0, 1000.0) => ldFiltPeakV; }
+            ldFiltPeakV => ldFiltEnvV;
+            ldEnv.keyOn();
+            if(chordTone(ldMidi)) 3 => ldGate; else 1 => ldGate;
         }
-    } else if(arrLevel < 3) {
-        0.0 => ldAmpTarget;
+    } else {
+        ldEnv.keyOff();
+        0 => ldGate;
     }
 
     // Advance phrase step
@@ -926,85 +1203,8 @@ while(true) {
         if(phraseStep >= PHRASE_LEN) 0 => phraseStep;
     }
 
-    // ---- SUBSTEP ENVELOPE UPDATES ----
-    stepDur => dur thisStepDur;
-    if(s % 2 == 0) {
-        stepDur * 2.0 * swingAmt => thisStepDur;
-    } else {
-        stepDur * 2.0 * (1.0 - swingAmt) => thisStepDur;
-    }
-    for(0 => int sub; sub < SUBSTEPS; sub++) {
-        // Kick pitch envelope
-        if(kickOsc.gain() > 0.005) {
-            40.0 + 90.0 * Math.exp(-kickPh * 8.0) => kickOsc.freq;
-            kickOsc.freq() * 4.0 => kickLPF.freq;
-            kickOsc.gain() * 0.91 => kickOsc.gain; // ~250ms tail, out of the bass's way
-            kickPh + 0.08 => kickPh;
-        } else {
-            0.0 => kickOsc.gain;
-        }
-
-        // Impact decay
-        if(impactG.gain() > 0.01) {
-            impactG.gain() * 0.97 => impactG.gain;
-            impactOsc.freq() * 0.998 => impactOsc.freq;
-        } else {
-            0.0 => impactG.gain;
-            0.0 => impactOsc.gain;
-        }
-
-        // Riser
-        riserBP.freq() + (riserFreqTarget - riserBP.freq()) * 0.05 => riserBP.freq;
-
-        // ACID BASS envelope decay (the squelch)
-        // Amp: pluck and decay
-        bassEnv * 0.86 => bassEnv; // short notes: each 16th articulates
-        bassEnv * 0.18 => bassG.gain;
-        bassEnv * 0.22 => bassSub.gain;
-        // Filter: pluck and decay toward a low resting value
-        bassFiltEnv * 0.93 + 600.0 * 0.07 => bassFiltEnv;
-        bassF.freq() + (bassFiltEnv - bassF.freq()) * 0.20 => bassF.freq;
-        // Slow pitch drift on the second osc — adds organic life
-        bassDriftPhase + 0.0001 => bassDriftPhase;
-        bassOsc1.freq() * (1.003 + Math.sin(bassDriftPhase) * 0.001) => bassOsc2.freq;
-
-        // Lead filter
-        ldF.freq() + (ldFiltTarget - ldF.freq()) * 0.04 => ldF.freq;
-        if(ldFiltTarget > 1500.0) ldFiltTarget * 0.999 => ldFiltTarget;
-
-        // Lead amplitude env
-        ldAmpCurrent + (ldAmpTarget - ldAmpCurrent) * 0.35 => ldAmpCurrent; // ~60ms attack
-        ldAmpCurrent => ldDry.gain;
-        if(ldAmpTarget > 0.005) ldAmpTarget * 0.96 => ldAmpTarget;
-
-        // FM mod depth smooth + apply
-        ldModDepth + (ldModDepthTarget - ldModDepth) * 0.05 => ldModDepth;
-        ldModDepth => ldMod.gain;
-        if(ldModDepthTarget > 5.0) ldModDepthTarget * 0.992 => ldModDepthTarget;
-
-        // Pad LFO (faster in goa for movement)
-        0.003 => float padLfoRate;
-        if(arrLevel >= 3) padLfoRate * 1.5 => padLfoRate;
-        if(phraseBar % 4 == 2) padLfoRate * 1.3 => padLfoRate;
-        if(phraseBar >= 12) padLfoRate * 0.7 => padLfoRate;
-        padLfoPhase + padLfoRate => padLfoPhase;
-        Math.sin(padLfoPhase) * 250.0 => float padLfoMod;
-        padF.freq() + ((padFiltTarget + padLfoMod) - padF.freq()) * 0.015 => padF.freq;
-        if(padFiltTarget > 400.0) padFiltTarget * 0.9997 => padFiltTarget;
-        padG.gain() + (padGainTarget - padG.gain()) * 0.01 => padG.gain;
-        padDriftPhase + 0.0001 => padDriftPhase;
-        padRootFreq * (1.0 + Math.sin(padDriftPhase) * 0.002) => padOsc4.freq;
-        if(transition == 4) 0.0 => padGainTarget;
-
-        // FX HPF release
-        if(fxType != 1 && !introActive) fxHPF.freq() + (20.0 - fxHPF.freq()) * 0.04 => fxHPF.freq;
-
-        // Master gain
-        masterGain + (masterTarget - masterGain) * 0.02 => masterGain;
-        masterGain * volume => master.gain;
-
-        thisStepDur / SUBSTEPS => now;
-    }
+    if(s % 2 == 0) stepDur * 2.0 * swingAmt => now;
+    else stepDur * 2.0 * (1.0 - swingAmt) => now;
 
     stepCount + 1 => stepCount;
 }

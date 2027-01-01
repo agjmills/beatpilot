@@ -30,7 +30,8 @@ stepDur / SUBSTEPS => dur subDur;            // envelope update period (62.5ms)
 
 // ============ STATE ============
 0 => int energy;
-0 => int key;
+0 => int key;       // sounding key (tune key plus the pass's modulation)
+0 => int keyBase;   // key the tune asked for
 0 => int scaleType;
 0 => int seed;
 0 => int lastEventTs;
@@ -64,6 +65,17 @@ stepDur / SUBSTEPS => dur subDur;            // envelope update period (62.5ms)
 0 => int chordRoot;
 0 => int phraseBar;
 0 => int phraseRepeat;
+0 => int formPass;     // phraseRepeat % 5
+0 => int effE;         // left-hand texture level for the current pass
+0 => int keepFlag;     // next note is a pickup that rings over the bar line
+0 => int scaleBase;      // scale the tune asked for
+0 => int midOn;         // this bar changes chord at its midpoint
+0 => int melFrom;       // first step barMelMin() looks at
+0 => int suspActive;    // a 4-3 suspension is sounding into this bar
+0 => int suspRes;       // degree it resolves to on beat 2
+0 => int suspMidi;
+380 => int keepHold;    // ms a pickup or suspension rings before it is damped
+-1 => int pendEnergy;   // energy change waiting for the next 4-bar block
 
 64 => int PHRASE_LEN;
 -99 => int REST;
@@ -71,14 +83,20 @@ int motif[64];      // A melody (key scale degrees, 0 = tonic; REST = silence)
 int motifB[64];     // B melody (contrasting section, bars 8-11)
 int bassLine[64];   // bass passing tones (A section), REST = none
 0 => int motifGenerated;
-0 => int phraseStep;
 
-// Arrangement: 0 = left hand alone, 1 = + melody, 2 = + melody in octaves
+// Arrangement: 0 = left hand alone, 1 = + melody, 2 = + melody in octaves.
+// One row per pass of the form: statement, development (a 4th up), breakdown
+// (the left hand answers the cell, harmony from a new progression), return,
+// stripped.
 int arrangement[16];
-[[0,0,0,0, 1,1,1,1, 2,2,2,2, 1,1,1,1],
+[[1,1,1,1, 1,1,1,1, 1,1,1,1, 1,1,1,1],
  [1,1,1,1, 1,1,1,1, 2,2,2,2, 1,1,1,1],
- [1,1,1,1, 0,0,0,0, 2,2,2,2, 1,1,1,1]]
+ [1,1,1,1, 0,0,0,0, 0,0,0,0, 1,1,1,1],
+ [2,2,2,2, 1,1,1,1, 2,2,2,2, 2,2,2,2],
+ [0,0,0,0, 1,1,1,1, 0,0,0,0, 1,1,1,1]]
     @=> int arrTemplates[][];
+[0.9, 1.0, 0.7, 1.15, 0.7] @=> float passDyn[];
+[0, 0, 1, 0, 0] @=> int passProg[];
 
 // ============ SCALES ============
 // 0: natural minor (default mournful)
@@ -112,19 +130,25 @@ fun int degSemi(int deg, int root) {
     return sclPc(i, root) + o * 12;
 }
 
-// Diminished triads (ii in minor, vi in dorian) sound wrong in this style:
-// move such a chord up a step (ii -> III, vi -> bVII).
-fun int fixRoot(int r) {
-    mod7(r) => int rr;
-    degSemi(rr + 4, rr) - degSemi(rr, rr) => int fifth;
-    if(fifth == 6) return mod7(rr + 1);
-    return rr;
+fun int triadOK(int r) {
+    degSemi(r + 2, r) - degSemi(r, r) => int third;
+    degSemi(r + 4, r) - degSemi(r, r) => int fifth;
+    return (third == 3 || third == 4) && fifth == 7;
 }
 
-// Legacy helper (degree in the plain scale, given octave)
-fun int note(int degree, int octave) {
-    if(degree < 0) return 0;
-    return key + octave * 12 + degSemi(degree, chordRoot);
+// Only major or minor triads: a chord that comes out diminished or augmented
+// in the current scale moves to the nearest degree that does not.
+fun int fixRoot(int r) {
+    mod7(r) => int rr;
+    if(triadOK(rr)) return rr;
+    [1, -2, 2, -1] @=> int alt[];
+    for(0 => int k; k < alt.cap(); k++) if(triadOK(mod7(rr + alt[k]))) return mod7(rr + alt[k]);
+    return 0;
+}
+
+fun float jitter(int n) {
+    (n * 1103515245 + 12345) & 0x7fffffff => int h;
+    return ((h >> 8) % 1001 - 500) / 10000.0;
 }
 
 fun int isCT(int d, int r) {
@@ -171,7 +195,7 @@ fun void snapPass(int arr[], int ch[]) {
                Math.abs(degSemi(d, r) - degSemi(prev, r)) <= 2) 1 => stepwise;
             if(nx >= 0 && Math.abs(arr[nx] - d) == 1 &&
                Math.abs(degSemi(arr[nx], r) - degSemi(d, r)) <= 2) 1 => stepwise;
-            if(i % 8 == 0 || !stepwise || len > 4) {
+            if(i % 8 == 0 || !stepwise || len >= 4) {
                 1 => int dir;
                 if(prev != REST && d < prev) -1 => dir;
                 nearCT(d, r, dir) => arr[i];
@@ -185,7 +209,9 @@ fun void snapPass(int arr[], int ch[]) {
 // bar 1 = cell, bar 2 = varied cell (sequence / inversion / retrograde)
 // anchored on the nearest chord tone, bar 3 = climax (cell up high, then an
 // approach note from below), bar 4 = half the cell + cadence, held.
-fun void composeSection(int arr[], int ch[], int start, int rhy, int lp, int rs, int vt, int cadTarget) {
+[[48, 56], [50, 58], [52, 60]] @=> int cadPos[][];
+
+fun void composeSection(int arr[], int ch[], int start, int rhy, int lp, int rs, int vt, int cadTarget, int cr) {
     for(0 => int i; i < 64; i++) REST => arr[i];
     rhythms[rhy] @=> int R[];
     nearCT(start, ch[0], 1) => int d0;
@@ -212,14 +238,16 @@ fun void composeSection(int arr[], int ch[], int start, int rhy, int lp, int rs,
 
     nearCT(cadTarget, ch[3], -1) => int cad;
     nearCT(cad + 2, ch[3], 1) => int pre;
-    pre => arr[48]; cad => arr[56];
+    pre => arr[cadPos[cr][0]]; cad => arr[cadPos[cr][1]];
     snapPass(arr, ch);
 }
 
 fun void chooseArrangement() {
-    arrTemplates[(seed + phraseRepeat) % arrTemplates.cap()] @=> int t[];
+    arrTemplates[formPass] @=> int t[];
     for(0 => int i; i < 16; i++) t[i] => arrangement[i];
 }
+
+0 => int cadRhy;
 
 fun void generateMotif() {
     seed => int s;
@@ -229,18 +257,21 @@ fun void generateMotif() {
         fixRoot(progsB[progIdx][i]) => chB[i];
     }
     [2, 1, -1, 2, 3, -2] @=> int leaps[];
-    leaps[s % leaps.cap()] => int leap1;
+    leaps[(s / 3) % leaps.cap()] => int leap1;
     [-1, 0, 1, -1, -2] @=> int resolves[];
-    resolves[(s / 2) % resolves.cap()] => int res;
+    resolves[(s / 7) % resolves.cap()] => int res;
+    // a neighbour wobble (back to the first note) makes the variations inaudible
+    if(leap1 + res == 0) 0 => res;
     [2, 4, 7, 4] @=> int starts[];
-    starts[(s / 3) % starts.cap()] => int st;
-    (s / 5) % rhythms.cap() => int rhy;
-    (s / 7) % 3 => int vt;
+    starts[(s / 11) % starts.cap()] => int st;
+    (s / 13) % rhythms.cap() => int rhy;
+    (s / 17) % 3 => int vt;
     // A: cadence aims at the tonic. B: starts a 3rd higher, inverted cell,
     // different rhythm, and ends on a half cadence (degree 1 over V).
-    composeSection(motif, chA, st, rhy, leap1, res, vt, 0);
+    (s / 19) % 3 => cadRhy;
+    composeSection(motif, chA, st, rhy, leap1, res, vt, 0, cadRhy);
     st + 2 => int stB; if(stB > 6) st => stB;
-    composeSection(motifB, chB, stB, (rhy + 2) % rhythms.cap(), -leap1, -res, (vt + 1) % 3, 1);
+    composeSection(motifB, chB, stB, (rhy + 2) % rhythms.cap(), -leap1, -res, (vt + 1) % 3, 1, cadRhy);
 
     // Bass passing tone on beat 4 when the next root is a 3rd+ away and the
     // passing degree is a tone of the current chord (an inversion walk)
@@ -257,58 +288,142 @@ fun void generateMotif() {
         }
     }
     chooseArrangement();
-    0 => phraseStep;
     1 => motifGenerated;
 }
 
-// ============ MASTER BUS + REVERB ============
-Gain masterOut => HPF fxHPF => Dyno lim => dac;
-20.0 => fxHPF.freq; 0.5 => fxHPF.Q;
-lim.limit(); 0.85 => lim.thresh;   // safety only: piano peaks are spiky
-Gain master => Gain dryOut => masterOut;
-0.0 => master.gain;
+// The cell and seed stay fixed across the form; each pass changes one thing
+// and the original returns. The seed picks the development (a 4th up, the
+// relative major/minor, or a different progression) and the pass order.
+fun void startPass() {
+    [0, 1, 2, 3, 4] @=> int ordA[];
+    [0, 1, 4, 3, 2] @=> int ordB[];
+    if((seed / 29) % 2 == 0) ordA[phraseRepeat % 5] => formPass;
+    else ordB[phraseRepeat % 5] => formPass;
+    keyBase => int k;
+    scaleBase => int sc;
+    passProg[formPass] => int pp;
+    if(formPass == 1) {
+        (seed / 23) % 3 => int opt;
+        if(opt == 0) 5 +=> k;
+        else if(opt == 1) {
+            if(scaleBase == 2) { 9 +=> k; 0 => sc; }
+            else { 3 +=> k; 2 => sc; }
+        }
+        else 2 => pp;
+    }
+    k % 12 => key;
+    sc => scaleType;
+    (seed % progs.cap() + pp) % progs.cap() => progIdx;
+    generateMotif();
+}
 
-// Multi-tap delay reverb — long, hall-like (piano needs serious sustain)
-master => DelayL rv1 => Gain rvFb1 => LPF rvF1 => Gain rvMix => masterOut;
-master => DelayL rv2 => Gain rvFb2 => LPF rvF2 => rvMix;
-master => DelayL rv3 => Gain rvFb3 => LPF rvF3 => rvMix;
-master => DelayL rv4 => Gain rvFb4 => LPF rvF4 => rvMix;
-rvFb1 => rv3; rvFb2 => rv4; rvFb3 => rv1; rvFb4 => rv2;
-0.18::second => rv1.max => rv1.delay;
-0.23::second => rv2.max => rv2.delay;
-0.31::second => rv3.max => rv3.delay;
-0.41::second => rv4.max => rv4.delay;
-0.55 => rvFb1.gain; 0.52 => rvFb2.gain; 0.50 => rvFb3.gain; 0.48 => rvFb4.gain;
-2500.0 => rvF1.freq; 2200.0 => rvF2.freq; 2000.0 => rvF3.freq; 1800.0 => rvF4.freq;
-0.43 => rvMix.gain;
-1.0 => dryOut.gain;
+// Breakdown and stripped passes thin the left hand
+fun void setEffE() {
+    energy => int e;
+    if(formPass == 2) e - 2 => e;
+    if(formPass == 4) e - 1 => e;
+    if(e < 1 && energy >= 1) 1 => e;
+    if(e < 0) 0 => e;
+    e => effE;
+}
+
+// ============ MASTER BUS + REVERB ============
+Gain masterL => HPF fxHPFL => Dyno limL => dac.left;
+Gain masterR => HPF fxHPFR => Dyno limR => dac.right;
+fun void setHPF(float f) { f => fxHPFL.freq; f => fxHPFR.freq; }
+0.5 => fxHPFL.Q => fxHPFR.Q;
+setHPF(20.0);
+limL.limit(); limR.limit();
+0.7 => limL.thresh => limR.thresh;
+5::ms => limL.attackTime => limR.attackTime;
+100::ms => limL.releaseTime => limR.releaseTime;
+0.0 => masterL.gain => masterR.gain;
+
+// Hall: send -> high-pass -> two allpass diffusers -> four prime-length delay
+// lines in a ring with damping in each loop. The wet is taken from the lines
+// outside the feedback gain, taps 1 and 3 left, 2 and 4 right.
+class Allpass {
+    Gain in; Gain out; DelayL d; Gain fb; Gain ng;
+    fun void init(dur t, float g) {
+        t => d.max => d.delay;
+        g => fb.gain; -g => ng.gain;
+        in => d => fb => in;
+        d => out;
+        in => ng => out;
+    }
+}
+Gain rvSend => HPF rvHP;
+Allpass ap1;
+Allpass ap2;
+220.0 => rvHP.freq;
+ap1.init(5.3::ms, 0.6);
+ap2.init(11.3::ms, 0.6);
+rvHP => ap1.in;
+ap1.out => ap2.in;
+Gain rvIn;
+ap2.out => rvIn;
+0.35 => rvIn.gain;
+[0.031, 0.041, 0.053, 0.067] @=> float rvTime[];
+[0.6, 0.65, 0.7, 0.75] @=> float rvPole[];
+DelayL @ rvD[4];
+OnePole @ rvLP[4];
+Gain @ rvFb[4];
+Gain rvWetL => masterL;
+Gain rvWetR => masterR;
+0.92 => float RV_FB;
+0.5 => rvWetL.gain => rvWetR.gain;
+0.3 => rvSend.gain;
+for(0 => int i; i < 4; i++) {
+    DelayL d; d @=> rvD[i];
+    OnePole lp; lp @=> rvLP[i];
+    Gain g; g @=> rvFb[i];
+    rvTime[i]::second => d.max => d.delay;
+    rvPole[i] => lp.pole;
+    RV_FB => g.gain;
+    rvIn => d => lp => g;
+    if(i % 2 == 0) lp => rvWetL; else lp => rvWetR;
+}
+for(0 => int i; i < 4; i++) rvFb[i] => rvD[(i + 1) % 4];
 
 // ============ PIANO SAMPLES (Salamander Grand Piano, CC0) ============
 // 11 keyzones at v8 (medium-forte velocity layer):
 // MIDI 36 (C2), 42 (F#2), 48 (C3), 54 (F#3), 60 (C4), 66 (F#4),
 // 72 (C5), 78 (F#5), 84 (C6), 90 (F#6), 96 (C7)
-// Two buffers per zone (round-robin) so notes in the same zone don't cut
-// each other off; each has an envelope so the pedal can damp it.
+// SMP_PER buffers per zone so notes in a zone ring together; a note that has
+// to take over a sounding buffer ramps it down first. Each has an envelope so
+// the pedal can damp it, and a fixed pan by zone.
 [36, 42, 48, 54, 60, 66, 72, 78, 84, 90, 96] @=> int smpMidi[];
-22 => int NUM_SMP;
-SndBuf @ smpBuf[22];
-Envelope @ smpEnv[22];
-float smpAmp[22];
-int smpDamp[22];
-int smpRR[11];
+5 => int SMP_PER;
+11 * SMP_PER => int NUM_SMP;
+4.0 => float SMP_GAIN;
+0.35 => float PAN_SPREAD;   // low notes left, high notes right
+SndBuf @ smpBuf[88];
+Envelope @ smpEnv[88];
+Pan2 @ smpPan[88];
+LPF @ smpLP[88];
+float smpAmp[88];
+int smpDamp[88];
+float smpT[88];
+int smpKeep[88];
+int smpConn[88];   // 1 = patched into the buses (an unpatched buffer costs no CPU)
 for(0 => int i; i < NUM_SMP; i++) {
     SndBuf b; b @=> smpBuf[i];
     Envelope e; e @=> smpEnv[i];
-    smpBuf[i] => smpEnv[i] => master;
+    Pan2 pn; pn @=> smpPan[i];
+    LPF sl; sl @=> smpLP[i];
+    smpBuf[i] => smpEnv[i] => smpLP[i] => smpPan[i];
+    16000.0 => smpLP[i].freq;
+    ((i / SMP_PER) / 5.0 - 1.0) * PAN_SPREAD => smpPan[i].pan;
     0.0 => smpEnv[i].value;
     0.0 => smpAmp[i];
+    -1.0 => smpT[i];
 }
 
 FileIO smpTest;
 if(smpTest.open(smpDir + "p60.wav", FileIO.READ)) {
     smpTest.close();
     for(0 => int i; i < NUM_SMP; i++) {
-        smpDir + "p" + smpMidi[i / 2] + ".wav" => string path;
+        smpDir + "p" + smpMidi[i / SMP_PER] + ".wav" => string path;
         smpBuf[i].read(path);
         smpBuf[i].samples() => smpBuf[i].pos;  // start silent
     }
@@ -329,6 +444,49 @@ fun int nearestZone(int midi) {
     return best;
 }
 
+fun int smpActive(int b) {
+    return smpEnv[b].value() > 0.003 && smpBuf[b].pos() < smpBuf[b].samples();
+}
+
+// Idle buffer first (longest idle), then a damped one, then the oldest note
+fun int pickSample(int z) {
+    z * SMP_PER => int base;
+    base => int best;
+    1.0e9 => float bestScore;
+    for(0 => int k; k < SMP_PER; k++) {
+        base + k => int b;
+        smpT[b] => float sc;
+        if(!smpActive(b)) sc - 2.0e6 => sc;
+        else if(smpDamp[b]) sc - 1.0e6 => sc;
+        if(sc < bestScore) { sc => bestScore; b => best; }
+    }
+    return best;
+}
+
+fun void connectSample(int b) {
+    if(smpConn[b]) return;
+    smpPan[b].left => masterL;
+    smpPan[b].right => masterR;
+    smpLP[b] => rvSend;
+    1 => smpConn[b];
+}
+
+fun void startSample(int b, int z, int midi, float vel, int steal) {
+    connectSample(b);
+    if(steal) {
+        5::ms => smpEnv[b].duration;
+        0.0 => smpEnv[b].target;
+        6::ms => now;
+    }
+    Math.pow(2.0, (midi - smpMidi[z]) / 12.0) => smpBuf[b].rate;
+    0 => smpBuf[b].pos;
+    1800.0 + 15000.0 * vel => smpLP[b].freq;   // harder touch, brighter tone
+    vel * SMP_GAIN => smpAmp[b];
+    0 => smpDamp[b];
+    3::ms => smpEnv[b].duration;
+    smpAmp[b] => smpEnv[b].target;
+}
+
 // ============ PIANO VOICES (FM fallback) ============
 // Each voice: FM pair (1:1, slightly inharmonic) + octave and 3rd harmonics
 // through an LPF that closes as the note decays, a 2-cent unison partner,
@@ -337,6 +495,7 @@ fun int nearestZone(int midi) {
 // damps everything when the harmony changes. Amplitude runs through an
 // Envelope so decay/damping steps are smooth ramps, not zipper steps.
 16 => int NUM_VOICES;
+0.8 => float FM_GAIN;
 SinOsc @ vCarr[16];
 SinOsc @ vMod[16];
 SinOsc @ vDetune[16];
@@ -344,6 +503,7 @@ SinOsc @ vHarm2[16];
 SinOsc @ vHarm3[16];
 LPF @ vFilt[16];
 Envelope @ vEnv[16];
+Pan2 @ vPan[16];
 Noise @ vClick[16];
 BPF @ vClickBP[16];
 ADSR @ vClickEnv[16];
@@ -358,7 +518,8 @@ float vDecL[16];
 int vAge[16];
 int vDamp[16];
 int vMidi[16];
-int vConn[16];      // 1 = patched into master (idle voices cost no CPU)
+int vKeep[16];
+int vConn[16];      // 1 = patched into the buses (idle voices cost no CPU)
 
 for(0 => int i; i < NUM_VOICES; i++) {
     SinOsc co; co @=> vCarr[i];
@@ -368,17 +529,20 @@ for(0 => int i; i < NUM_VOICES; i++) {
     SinOsc h3; h3 @=> vHarm3[i];
     LPF lp; lp @=> vFilt[i];
     Envelope en; en @=> vEnv[i];
+    Pan2 pn; pn @=> vPan[i];
     Noise n; n @=> vClick[i];
     BPF bp; bp @=> vClickBP[i];
     ADSR ce; ce @=> vClickEnv[i];
 
     vMod[i] => vCarr[i];
     2 => vCarr[i].sync;
-    vCarr[i] => vFilt[i] => vEnv[i];   // patched to master only while sounding
+    vCarr[i] => vFilt[i] => vEnv[i];
     vDetune[i] => vFilt[i];
     vHarm2[i] => vFilt[i];
     vHarm3[i] => vFilt[i];
     vClick[i] => vClickBP[i] => vClickEnv[i];
+    vPan[i].left => masterL;
+    vPan[i].right => masterR;
 
     0.35 => vCarr[i].gain;
     0.12 => vDetune[i].gain;
@@ -419,20 +583,24 @@ fun void triggerNote(int midi, float vel) {
     if(midi < 21 || midi > 108) return;
     if(useSamples) {
         nearestZone(midi) => int z;
-        z * 2 + smpRR[z] => int b;
-        1 - smpRR[z] => smpRR[z];
-        Math.pow(2.0, (midi - smpMidi[z]) / 12.0) => smpBuf[b].rate;
-        0 => smpBuf[b].pos;
-        vel * 0.55 => smpAmp[b];
-        0 => smpDamp[b];
-        3::ms => smpEnv[b].duration;
-        smpAmp[b] => smpEnv[b].target;
+        pickSample(z) => int b;
+        smpActive(b) => int busy;
+        now / second => smpT[b];
+        keepFlag => smpKeep[b];
+        if(busy) spork ~ startSample(b, z, midi, vel, 1);
+        else startSample(b, z, midi, vel, 0);
         return;
     }
     allocVoice(midi) => int v;
-    if(!vConn[v]) { vEnv[v] => master; vClickEnv[v] => master; 1 => vConn[v]; }
+    if(!vConn[v]) {
+        vEnv[v] => vPan[v]; vEnv[v] => rvSend;
+        vClickEnv[v] => vPan[v]; vClickEnv[v] => rvSend;
+        1 => vConn[v];
+    }
     midi => vMidi[v];
+    Math.max(-1.0, Math.min(1.0, (midi - 66) / 30.0)) * PAN_SPREAD => vPan[v].pan;
     0 => vDamp[v];
+    keepFlag => vKeep[v];
     0 => vAge[v];
     Std.mtof(midi) => float f;
     f => vFreq[v];
@@ -457,21 +625,27 @@ fun void triggerNote(int midi, float vel) {
     Math.pow(10.0, -dl * 2.5 / 20.0 / 16.0) => vDecE[v];
     vel => vAmp[v];
     4::ms => vEnv[v].duration;
-    vel => vEnv[v].target;
+    vel * FM_GAIN => vEnv[v].target;
     vel * 0.14 => vClick[v].gain;
     f * 3.0 => vClickBP[v].freq;
     if(vClickBP[v].freq() > 4500.0) 4500.0 => vClickBP[v].freq;
     vClickEnv[v].keyOn();
 }
 
-fun void triggerBass(int midi, float vel) {
-    triggerNote(midi, vel);
+// Sustain pedal change: everything already sounding is damped
+fun void releaseKept() {
+    keepHold::ms => now;
+    380 => keepHold;
+    for(0 => int v; v < NUM_VOICES; v++) if(vKeep[v]) { 1 => vDamp[v]; 0 => vKeep[v]; }
+    for(0 => int i; i < NUM_SMP; i++) if(smpKeep[i]) { 1 => smpDamp[i]; 0 => smpKeep[i]; }
 }
 
-// Sustain pedal change: everything already sounding is damped
+// A pickup note keeps ringing over the bar line and is damped half a beat later
 fun void pedalChange() {
-    for(0 => int v; v < NUM_VOICES; v++) if(vAmp[v] > 0.0) 1 => vDamp[v];
-    for(0 => int i; i < NUM_SMP; i++) if(smpAmp[i] > 0.0) 1 => smpDamp[i];
+    0 => int kept;
+    for(0 => int v; v < NUM_VOICES; v++) if(vAmp[v] > 0.0) { if(vKeep[v]) 1 => kept; else 1 => vDamp[v]; }
+    for(0 => int i; i < NUM_SMP; i++) if(smpAmp[i] > 0.0) { if(smpKeep[i]) 1 => kept; else 1 => smpDamp[i]; }
+    if(kept) spork ~ releaseKept();
 }
 
 // ============ STATE FILE READER ============
@@ -492,23 +666,24 @@ fun void readState() {
            (musicSig < 0 || phraseBar == 15 || masterTarget < 0.01)) {
             newSig => musicSig;
             Math.srandom(newSeed * 7919 + newKey * 31 + newScale + 1);
-        newKey % 12 => key;
-        newScale % scales.cap() => scaleType;
+        newKey % 12 => keyBase;
+        newScale % scales.cap() => scaleBase;
         newSeed % 256 => seed;
-        seed % progs.cap() => progIdx;
         -1 => phraseBar; // the advance below lands it on bar 0
         0 => chordIdx;
         0 => phraseRepeat;
+        startPass();
         progs[progIdx][0] => chordRoot;
-        generateMotif();
         }
 
         if(newTs != lastEventTs && newTs > 0) {
             newTs => lastEventTs;
 
-            newEnergy => energy;
-            if(energy > 3) 3 => energy;
-            if(energy < 0) 0 => energy;
+            newEnergy => int ne;
+            if(ne > 3) 3 => ne;
+            if(ne < 0) 0 => ne;
+            if(energy == 0 || masterTarget < 0.01) { ne => energy; -1 => pendEnergy; }
+            else ne => pendEnergy;
             0 => barsSinceEvent;
             1.0 => masterTarget;
         }
@@ -544,7 +719,7 @@ fun void buildVoicing(int melMin) {
     // bar, or a b9 over the root, is not allowed.
     int cand[3]; int cpen[3];
     sev => cand[0]; nin => cand[1];
-    if((seed / 11) % 2 == 1 || ((sev - rpc) + 12) % 12 == 11) { nin => cand[0]; sev => cand[1]; }
+    if((seed / 19) % 2 == 1 || ((sev - rpc) + 12) % 12 == 11) { nin => cand[0]; sev => cand[1]; }
     rpc => cand[2];
     0 => cpen[0]; 1 => cpen[1]; 3 => cpen[2];
     67 => int hi;
@@ -563,7 +738,7 @@ fun void buildVoicing(int melMin) {
             cand[c] => int pc;
             if(c < 2) {
                 if(((pc - rpc) + 12) % 12 == 1) continue;
-                if(((barMelMask >> ((pc + 1) % 12)) & 1) || ((barMelMask >> ((pc + 11) % 12)) & 1)) continue;
+                if(((barMelMask >> ((pc + 1) % 12)) & 1) || ((barMelMask >> ((pc + 11) % 12)) & 1) || ((barMelMask >> ((pc + 6) % 12)) & 1)) continue;
             }
             for(lo => int x; x <= hi; x++) {
                 if(x % 12 != p0) continue;
@@ -602,7 +777,7 @@ fun void buildVoicing(int melMin) {
 }
 
 fun void rollUpper(float vel, int withBass) {
-    if(withBass) { triggerBass(lh[0], vel * 1.2); 45::ms => now; }
+    if(withBass) { triggerNote(lh[0], vel * 1.2); 45::ms => now; }
     triggerNote(lh[1], vel);
     40::ms => now;
     triggerNote(lh[2], vel * 0.92);
@@ -612,29 +787,30 @@ fun void rollUpper(float vel, int withBass) {
 
 // Phrase-level dynamics: A softer, B the high point, last bar dies away
 fun float dynamics() {
-    [0.85, 0.92, 1.10, 0.95] @=> float sec[];
+    [0.8, 0.9, 1.2, 0.95] @=> float sec[];
     [0.96, 0.92, 1.08, 0.86] @=> float inBar[];
-    sec[phraseBar / 4] * inBar[phraseBar % 4] => float d;
+    sec[phraseBar / 4] * inBar[phraseBar % 4] * passDyn[formPass] => float d;
     if(phraseBar == 15) d * 0.85 => d;
     return d;
 }
 
 fun void playLeftHand(int s) {
     dynamics() => float dyn;
-    ((seed * 17 + stepCount) % 100 - 50) / 1000.0 => float jit;
-    if(energy == 0) {
+    1.0 + jitter(seed * 7919 + stepCount * 31) * 2.0 => float jb;
+    1.0 + jitter(seed * 7919 + stepCount * 31 + 1) * 2.0 => float ju;
+    if(effE == 0) {
         if(s == 0) spork ~ rollUpper(0.18 * dyn, 1);
         return;
     }
-    if(energy == 1) {
+    if(effE == 1) {
         // Satie: bass on beat 1, soft rolled chord on beat 2
-        if(s == 0) triggerBass(lh[0], (0.36 + jit) * dyn);
-        if(s == 4) spork ~ rollUpper((0.20 + jit) * dyn, 0);
-        if(s == 10 && phraseBar % 2 == 1) triggerNote(lh[2], (0.14 + jit) * dyn);
+        if(s == 0) triggerNote(lh[0], 0.36 * jb * dyn);
+        if(s == 4) spork ~ rollUpper(0.20 * ju * dyn, 0);
+        if(s == 10 && phraseBar % 2 == 1) triggerNote(lh[2], 0.14 * ju * dyn);
     } else {
         int idx;
         float v;
-        if(energy == 2) {
+        if(effE == 2) {
             if(s % 2 == 1) return;
             pat8[(seed + inB()) % pat8.cap()][s / 2] => idx;
             0.20 => v;
@@ -656,20 +832,20 @@ fun void playLeftHand(int s) {
                 key + 36 + degSemi(pd, chordRoot) => int pm;
                 while(pm - lh[0] > 6) pm - 12 => pm;
                 while(lh[0] - pm > 6) pm + 12 => pm;
+                while(pm < 33) pm + 12 => pm;
                 pm => m;
             }
         }
-        if(idx == 0) triggerBass(m, (v + jit) * dyn);
-        else triggerNote(m, (v + jit) * dyn);
-        if(energy == 3 && s == 0 && lh[0] - 12 >= 28) triggerBass(lh[0] - 12, 0.22 * dyn);
+        if(idx == 0) triggerNote(m, v * jb * dyn);
+        else triggerNote(m, v * ju * dyn);
+        if(effE == 3 && s == 0 && lh[0] - 12 >= 33) triggerNote(lh[0] - 12, 0.22 * dyn);
     }
 }
 
 // ============ RIGHT HAND (melody) ============
 0 => int melTonic;
 fun void setMelTonic() {
-    key + 60 => melTonic;
-    if(melTonic < 64) melTonic + 12 => melTonic;
+    58 + (key + 2) % 12 => melTonic;
 }
 
 fun int melMidi(int deg) { return melTonic + degSemi(deg, chordRoot); }
@@ -680,7 +856,7 @@ fun int barMelMin() {
     if(inB()) motifB @=> arr;
     1000 => int mn;
     (phraseBar % 4) * 16 => int o;
-    for(0 => int i; i < 16; i++) {
+    for(melFrom => int i; i < 16; i++) {
         arr[o + i] => int d;
         if(d != REST) {
             melMidi(d) => int m;
@@ -689,6 +865,7 @@ fun int barMelMin() {
             if(phraseBar / 4 == 3 && melMidi(d - 1) < mn) melMidi(d - 1) => mn; // ornaments
         }
     }
+    if(suspActive) barMelMask | (1 << (suspMidi % 12)) => barMelMask;
     if(mn == 1000) return -1;
     return mn;
 }
@@ -697,45 +874,125 @@ fun void playMelody(int s, int arrLevel) {
     motif @=> int arr[];
     if(inB()) motifB @=> arr;
     (phraseBar % 4) * 16 + s => int idx;
-    idx => phraseStep;
     phraseBar / 4 => int rep;
     arr[idx] => int deg;
+    if(suspActive) {
+        if(s == 0) { deg => suspRes; REST => deg; }
+        else if(s == 4) suspRes => deg;
+    }
     0 => int grace;
-    // rep 1 (A'): leave out one weak note — a question rather than a statement
-    if(rep == 1 && deg != REST && s % 8 != 0 && (seed + idx + phraseRepeat) % 4 == 0) REST => deg;
+    // rep 1 (A'): leave out one weak note after the cell bar — a question rather
+    // than a statement
+    if(rep == 1 && deg != REST && !suspActive && phraseBar % 4 != 0 && s % 8 != 0 &&
+       (seed + idx + phraseRepeat * 3) % 4 == 0) REST => deg;
+    // later passes end A' open: up a chord tone instead of home
+    if(rep == 1 && formPass > 0 && idx == cadPos[cadRhy][1] && deg != REST) nearCT(deg + 2, chordRoot, 1) => deg;
     // rep 3 (A''): approach notes from a step below into selected notes
     if(rep == 3 && deg == REST && (s == 6 || s == 14) && idx + 2 < 64 && arr[idx + 2] != REST &&
-       arr[idx + 1] == REST && arr[idx - 1] == REST && (seed + phraseBar + s / 8) % 2 == 0) {
+       arr[idx + 1] == REST && arr[idx - 1] == REST && (seed + phraseBar + phraseRepeat + s / 8) % 2 == 0) {
         arr[idx + 2] - 1 => deg;
         1 => grace;
     }
+    if(midOn && s >= 8 && !grace && deg != REST) nearCT(deg, chordRoot, 1) => deg;
     if(deg == REST) return;
     melMidi(deg) => int midi;
-    [0.96, 0.92, 1.08, 0.88] @=> float inBar[];
     0.46 * dynamics() => float vel;
     if(s % 8 == 0) vel + 0.04 => vel;
     vel + (deg - 3) * 0.012 => vel;          // the line swells as it climbs
     if(grace) vel * 0.7 => vel;
     if(energy == 1) vel * 0.85 => vel;
     if(energy == 3) vel * 1.08 => vel;
-    ((seed * 17 + stepCount) % 100 - 50) / 1000.0 + vel => vel;
+    jitter(seed * 7919 + stepCount * 31 + 2) + vel => vel;
     if(vel > 0.75) 0.75 => vel;
     if(vel < 0.15) 0.15 => vel;
     triggerNote(midi, vel);
     if(arrLevel >= 2 && !grace) {
-        if(midi + 12 <= 93) triggerNote(midi + 12, vel * 0.55);
+        if(midi + 12 <= 90) triggerNote(midi + 12, vel * 0.55 * (1.0 + jitter(seed * 7919 + stepCount * 31 + 3) * 2.0));
         else triggerNote(midi - 12, vel * 0.5);
     }
 }
 
+fun int rawChord(int bar) {
+    bar % 4 => int ci;
+    progs[progIdx][ci] => int raw;
+    if(bar >= 8 && bar < 12) progsB[progIdx][ci] => raw;
+    return raw;
+}
+
+// Passes with a quiet right hand: the left hand answers the cell an octave down
+fun void playAnswer(int s) {
+    motif @=> int arr[];
+    if(inB()) motifB @=> arr;
+    arr[(phraseBar % 4) * 16 + s] => int deg;
+    if(deg == REST) return;
+    if(midOn && s >= 8) nearCT(deg, chordRoot, 1) => deg;
+    0.3 * dynamics() * (1.0 + jitter(seed * 7919 + stepCount * 31 + 5) * 2.0) => float vel;
+    triggerNote(melMidi(deg) - 12, vel);
+}
+
+// Anacrusis: the step below the next section's first note, ringing into the new bar
+fun void playPickup() {
+    motif @=> int arr[];
+    if(phraseBar == 7) motifB @=> arr;
+    arr[0] => int d;
+    if(d == REST) return;
+    fixRoot(rawChord(phraseBar + 1)) => int nr;
+    0.3 * dynamics() => float vel;
+    1 => keepFlag;
+    triggerNote(melTonic + degSemi(d - 1, nr), vel);
+    0 => keepFlag;
+}
+
+// 4-3 suspension: the melody note a step above the next bar's first note is
+// prepared in this bar, held over the bar line and resolves down on beat 2
+fun void planSusp(int arrLevel) {
+    phraseBar + 1 => int nb;
+    if(nb >= 16 || formPass == 0 || arrLevel < 1 || midOn) return;
+    if((seed + phraseRepeat * 5 + phraseBar * 3) % 5 != 0) return;
+    if(arrangement[nb] < 1 || (phraseRepeat % 3 == 2 && nb >= 4 && nb < 8)) return;
+    motif @=> int cur[];
+    if(inB()) motifB @=> cur;
+    motif @=> int nxt[];
+    if(nb >= 8 && nb < 12) motifB @=> nxt;
+    (phraseBar % 4) * 16 => int co;
+    (nb % 4) * 16 => int no;
+    for(12 => int k; k < 16; k++) if(cur[co + k] != REST) return;
+    nxt[no] => int r;
+    if(r == REST) return;
+    for(1 => int k; k < 5; k++) if(nxt[no + k] != REST) return;
+    fixRoot(rawChord(nb)) => int nr;
+    r + 1 => int sd;
+    if(isCT(sd, nr) || !isCT(r, nr) || !isCT(sd, chordRoot)) return;
+    melTonic + degSemi(sd, chordRoot) => int sm;
+    sm - (melTonic + degSemi(r, nr)) => int gap;
+    if(gap < 1 || gap > 2) return;
+    1 => suspActive; r => suspRes; sm => suspMidi; 1000 => keepHold;
+    1 => keepFlag;
+    triggerNote(sm, 0.4 * dynamics());
+    0 => keepFlag;
+}
+
+// The right hand sits a few milliseconds behind the left
+fun void playRH(int s, int arrLevel, int answer) {
+    (18.0 + jitter(seed * 7919 + stepCount * 31 + 4) * 300.0)::ms => now;
+    if(answer) { playAnswer(s); return; }
+    if(arrLevel < 1) return;
+    if(s == 12) planSusp(arrLevel);
+    if(s == 14 && !suspActive && phraseBar % 4 == 3 && phraseBar < 15 && formPass > 0 && arrangement[phraseBar + 1] >= 1 &&
+       (seed + phraseRepeat + phraseBar) % 2 == 0) playPickup();
+    playMelody(s, arrLevel);
+}
+
 fun void computeChord() {
     phraseBar % 4 => chordIdx;
-    progs[progIdx][chordIdx] => int raw;
-    if(inB()) progsB[progIdx][chordIdx] => raw;
+    phraseBar => int bar;
+    // stripped pass: a bar without melody holds the previous bar's chord
+    if(formPass == 4 && arrangement[phraseBar] == 0 && phraseBar % 2 == 1) phraseBar - 1 => bar;
+    rawChord(bar) => int raw;
     // Substitution every 3rd pass through the phrase: in A' one inner chord
     // moves down a 3rd (shares two tones, so the melody still fits)
-    if(phraseRepeat % 3 == 2 && phraseBar >= 4 && phraseBar < 8 &&
-       chordIdx == 1 + (seed * 13 + phraseRepeat) % 2) raw - 2 => raw;
+    if(phraseRepeat % 3 == 2 && bar >= 4 && bar < 8 &&
+       bar % 4 == 1 + (seed * 13 + phraseRepeat) % 2 && fixRoot(raw - 2) == mod7(raw - 2)) raw - 2 => raw;
     fixRoot(raw) => chordRoot;
 }
 
@@ -803,31 +1060,42 @@ while(true) {
         if(phraseBar >= 16) {
             0 => phraseBar;
             phraseRepeat + 1 => phraseRepeat;
-            // Slow evolution: shift to a new progression every 3 cycles (~3 min)
-            if(phraseRepeat % 3 == 0 && phraseRepeat > 0 && energy >= 1) {
-                (seed + phraseRepeat * 7 + 19) % 256 => seed;
-                seed % progs.cap() => progIdx;
-                seed % scales.cap() => scaleType;
-                generateMotif();
-                <<< "Beatpilot [piano]: new movement" >>>;
-            }
-            chooseArrangement();
+            startPass();
         }
         computeChord();
 
         // Energy decay
-        if(barsSinceEvent > 8 && energy > 0) {
+        if(pendEnergy >= 0 && phraseBar % 4 == 0) {
+            pendEnergy => energy;
+            -1 => pendEnergy;
+        }
+        if(barsSinceEvent > 8 && energy > 0 && phraseBar % 4 == 0) {
             energy - 1 => energy;
             0 => barsSinceEvent;
         }
         if(barsSinceEvent > 12 && energy == 0) 0.0 => masterTarget;
 
+        setEffE();
+        0 => midOn;
+        if((phraseBar == 6 || phraseBar == 14) && formPass > 0 && chordRoot != fixRoot(4)) 1 => midOn;
         // Pedal change with the harmony, then voice the new chord
         pedalChange();
         if(motifGenerated) {
             setMelTonic();
             buildVoicing(barMelMin());
         }
+    }
+
+    // Second chord of a pre-cadence bar, pedalled with the change
+    if(s == 8) {
+        if(midOn && motifGenerated) {
+            fixRoot(4) => chordRoot;
+            pedalChange();
+            8 => melFrom;
+            buildVoicing(barMelMin());
+            0 => melFrom;
+        }
+        0 => suspActive;
     }
 
     // ---- ARRANGEMENT ----
@@ -838,15 +1106,15 @@ while(true) {
 
     if(motifGenerated) {
         playLeftHand(s);
-        if(arrLevel >= 1) playMelody(s, arrLevel);
+        spork ~ playRH(s, arrLevel, formPass == 2 && arrangement[phraseBar] == 0 && energy >= 2);
     }
 
     // ---- SUBSTEP ENVELOPE UPDATES ----
     // Rubato: the last beat of each 4-bar phrase broadens, the end of the
     // 16-bar phrase slows down more (ritardando)
     stepDur => dur thisStepDur;
-    if(phraseBar % 4 == 3 && s >= 12) thisStepDur * 1.08 => thisStepDur;
-    if(phraseBar == 15 && s >= 8) thisStepDur * (1.0 + (s - 7) * 0.035) => thisStepDur;
+    if(phraseBar % 4 == 3 && s >= 12) thisStepDur * 1.1 => thisStepDur;
+    if(phraseBar == 15 && s >= 8) thisStepDur * (1.0 + (s - 7) * 0.045) => thisStepDur;
     thisStepDur / SUBSTEPS => dur thisSub;
     for(0 => int sub; sub < SUBSTEPS; sub++) {
         for(0 => int v; v < NUM_VOICES; v++) {
@@ -859,11 +1127,11 @@ while(true) {
             if(vAmp[v] < 0.0005) {
                 0.0 => vAmp[v]; -1 => vMidi[v];
                 0.0 => vEnv[v].value;
-                vEnv[v] =< master; vClickEnv[v] =< master; 0 => vConn[v];
+                vEnv[v] =< vPan[v]; vEnv[v] =< rvSend; vClickEnv[v] =< vPan[v]; vClickEnv[v] =< rvSend; 0 => vConn[v];
                 continue;
             }
             thisSub => vEnv[v].duration;
-            vAmp[v] => vEnv[v].target;
+            vAmp[v] * FM_GAIN => vEnv[v].target;
             vModDepth[v] * 0.85 => vModDepth[v];
             vModDepth[v] => vMod[v].gain;
             vHarm2Amp[v] * vDecL[v] * 0.993 => vHarm2Amp[v];  // overtones fade first
@@ -873,6 +1141,12 @@ while(true) {
             vFiltCutoff[v] => vFilt[v].freq;
         }
         for(0 => int i; i < NUM_SMP; i++) {
+            if(smpConn[i] && !smpActive(i) && smpT[i] < now / second - 0.1) {
+                smpPan[i].left =< masterL;
+                smpPan[i].right =< masterR;
+                smpLP[i] =< rvSend;
+                0 => smpConn[i];
+            }
             if(smpAmp[i] <= 0.0 || !smpDamp[i]) continue;
             smpAmp[i] * 0.72 => smpAmp[i];
             if(smpAmp[i] < 0.0005) 0.0 => smpAmp[i];
@@ -881,7 +1155,7 @@ while(true) {
         }
 
         masterGain + (masterTarget - masterGain) * 0.02 => masterGain;
-        masterGain * volume => master.gain;
+        masterGain * volume => masterL.gain => masterR.gain;
 
         thisSub => now;
     }

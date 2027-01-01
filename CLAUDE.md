@@ -10,6 +10,7 @@ Raw SinOsc/TriOsc/SawOsc sound like test tones. Every melodic/harmonic voice nee
 - **Slow pitch drift LFO** on one of the pair (rate ~0.0001) so the sound lives and breathes
 - **Filter with movement** — LFO or envelope, never static. Even a gentle sweep transforms a tone.
 - **An amplitude envelope on every note** (ADSR/Envelope with a real attack and release). Smoothing a gain target toward a level is not an envelope: it turns a melody into one sustained tone sliding between pitches.
+- **Envelopes run at audio rate.** Use `ADSR`/`Envelope` UGens or a per-hit shred stepping every 1 ms. Multiplying a gain once per substep (26-54 ms) gives stair-stepped pitch sweeps and kicks that ring for a second under the bass.
 
 ### 2. Everything needs space
 Dry signals sound like a phone off the hook. Every engine must include:
@@ -17,7 +18,8 @@ Dry signals sound like a phone off the hook. Every engine must include:
 - Typical settings: feedback 0.3-0.45, LP cutoff 1500-3000Hz depending on genre brightness
 - **Lead delay** — dotted-eighth or quarter-note feedback delay. Sparse melodies rely on delay to fill space.
 - **Tap the wet signal outside the feedback loop.** `in => DelayL d => Gain fb => d` with the output taken from `d`, and a separate wet gain into the mix. Putting a small wet gain inside the loop multiplies it into every echo: several engines had echoes 30-70 dB down, which is the same as no delay. Aim for the first echo within ~6-10 dB of the dry note.
-- **High-pass the reverb send (~200-250 Hz).** Kick and sub in the reverb is mud.
+- **High-pass the reverb send (~200-250 Hz).** Kick and sub in the reverb is mud. Feed the reverb from a send bus (pad, keys, lead, snare/rim, skank), never from the whole master, and keep the LP darkening inside each feedback loop.
+- **Stereo, not mono.** Kick, bass, snare and lead centred; pad detuned pairs split about ±0.4; hats, keys and percussion offset; reverb taps alternate left and right.
 
 ### 3. Chord progressions, not random chords
 Never `Math.random2()` for chord roots. Every engine needs:
@@ -157,8 +159,9 @@ A track that never changes its effects sounds static. Occasional FX moments give
   3. **Third FX** (genre-specific): Delay feedback swell (lofi/DnB/techno), dub delay throw swell (dub), or shimmer boost (ambient).
 - **Release**: When the FX ends, parameters don't snap back — they smooth-decay toward base values (0.95 * current + 0.05 * base per bar for reverb/delay, substep smoothing for HPF).
 - **Filter changes always glide.** Set a target and move the cutoff toward it every substep; jumping the HPF once per bar caused full-scale clipping in DnB.
-- **Gain staging**: master peak at or below about -3 dBFS in every energy level and FX. A `Dyno` limiter after `fxHPF` is a reasonable safety net, not a substitute for sane levels.
-- **Signal chain**: All engines route through `Gain masterOut => HPF fxHPF => dac` with the HPF normally at 20Hz (transparent). Both dry and reverb outputs feed `masterOut`.
+- **Gain staging**: master peak at or below about -3 dBFS in every energy level and FX, with and without samples. A `Dyno` limiter after the HPF is a safety net, not a substitute for sane levels.
+- **Sample levels**: raw sample peaks differ by 30 dB across the packs. Set per-sample gains so each drum matches its synth level within ~2 dB, and route fills, ghosts and variations through the same hit functions so they use the sample path too.
+- **Signal chain**: a stereo pair, `Gain masterL => HPF fxHPFL => Dyno limL => dac.left` and the same for the right, with a `setHPF()` helper keeping both cutoffs equal and the HPF normally at 20 Hz. Voices reach the pair through `Pan2`; dry and reverb outputs both feed it.
 
 ### 15. Motif variation across repetitions
 The same 4-bar motif repeating identically sounds like a loop, not a performance. Each repetition within the 16-bar phrase gets subtle changes:
@@ -177,6 +180,14 @@ Repeating the same 4 chords forever becomes wallpaper. Every 3rd cycle of the 16
 - Applied via `chordSub[4]` array (-1 = no sub) checked after reading `progs[progIdx][chordIdx]`
 - Reset on new state events and at each phrase boundary
 
+### 16b. Form above the phrase
+A 16-bar loop with layers fading in and out is still a loop. Over minutes the track needs sections:
+- A form of 4-6 passes chosen by `phraseRepeat`: statement, development (call and response), breakdown, drop/return, and a stripped "version" or outro pass, then round again with variation.
+- In groove genres the drums belong to the arrangement (out, tops only, half-time, full), so breakdowns are real.
+- Build in the last 4 bars of the outgoing pass and land the drop on bar 0, never break down after the change.
+- Energy changes wait for the next `phraseBar % 4 == 0` (at once from silence) and never cost kickless bars.
+- Sections keep the cell and the state file's key and scale. A temporary modulation (up a fourth) must return, and `writeNow()` reports the sounding key.
+
 ### 17. Drum micro-variation
 Static drum patterns are the #1 giveaway of machine-generated music. Add seed-deterministic per-bar mutations:
 - `(seed + phraseBar * 7) % 8` gives a variation value per bar
@@ -187,8 +198,15 @@ Static drum patterns are the #1 giveaway of machine-generated music. Add seed-de
 
 ### 18. Per-note velocity humanization
 Even ±5% variation per hit makes the difference between "sequenced" and "played":
-- `((seed * 17 + stepCount) % 100 - 50) / 1000.0` gives -0.05 to +0.05 jitter
-- Applied to kick and hat velocity calculations in all engines
+- Hash the step, don't count it: `((seed * 17 + stepCount) % 100 - 50) / 1000.0` is a slow sawtooth that wraps every 100 steps and moves every layer together.
+  ```
+  fun float jitter(int n) {
+      (n * 1103515245 + 12345) & 0x7fffffff => int h;
+      return ((h >> 8) % 1001 - 500) / 10000.0;
+  }
+  ```
+  called as `jitter(seed * 7919 + stepCount * 31 + voiceId)` gives -0.05 to +0.05
+- A different `voiceId` per instrument (and per hand in piano), applied to kick and hat velocities at least
 - Fully deterministic — same seed + same step = same jitter
 
 ### 19. Dynamic filter LFO rate
@@ -217,6 +235,9 @@ Ears are the final test, but most of the bugs above are measurable. Log every no
 - Distinct 4-bar lead windows over 5 minutes: more than a handful (not 1-2), but the cell still recognisable
 - Each layer audible: nothing important more than ~25 dB below the kick; bass energy not concentrated below 40 Hz
 - Master peak ≤ -3 dBFS, no clipped samples
+- Engines at energy 3 within ~1 dB RMS of each other (about -25 dBFS), so switching genre doesn't jump in volume
+
+For level checks, hold the energy by rewriting the state file with a fresh timestamp every couple of seconds of audio time. Otherwise the engine decays in wall time under `--silent` and every level reads low by a different amount per engine.
 
 ### 13. State file interface
 Engines are started as `chuck genres/<genre>.ck:<run dir>` (see `lib/paths.sh`; without the argument they fall back to the legacy `/tmp/beatpilot-*` files). They read `<run dir>/state`:
@@ -244,7 +265,7 @@ Each bar (step 1) engines write `<run dir>/now` for the Claude Code player: `gen
 6. Build cell-based motif generator (4-bar lead phrase, seed-deterministic)
 7. Build bass line in the same generator, derived from the cell intervals
 8. Build arrangement mask (16 bars, 3 templates based on seed)
-9. Wire everything through `masterOut => HPF fxHPF => dac` (dry + reverb both feed `masterOut`)
+9. Wire everything through the stereo master pair, `masterL/R => HPF => Dyno => dac.left/right` (dry + reverb both feed it)
 10. Add drum fill logic (small fill every 4 bars, big fill every 16 bars)
 11. Add idle fadeout (`masterTarget` → 0.0 when energy == 0 and idle > threshold) + intro system
 12. Add velocity maps for all drums
