@@ -63,6 +63,9 @@ export const register: Register = (on, options) => {
   let agents = 0
   let callTimes: number[] = []
   let hasPrompt = false
+  // The setting can lag behind: a pick goes to the genre file where the host
+  // lists no plugin settings (the desktop app).
+  let chosen: Genre = genre
   let startPlayer: (() => Promise<void>) | null = null
 
   on('session.start', async ($, e, next) => {
@@ -192,6 +195,7 @@ export const register: Register = (on, options) => {
           if (showStatus) $.ui.status(statusText(now))
           if (lastGenre !== '' && now.genre !== lastGenre) $.ui.toast(`Beatpilot → ${now.genre}`)
           lastGenre = now.genre
+          if (isGenre(now.genre)) chosen = now.genre
         } else if (lastTick >= 0 && at - lastTickAt >= STALE_MS) {
           lastTick = -1
           await update($, nowAtom, () => null)
@@ -249,6 +253,7 @@ export const register: Register = (on, options) => {
             const { deny } = await $.config.set({ key: row.key, value: wanted })
             if (deny === undefined) return `Switching to ${wanted}.` // the reload applies it
           }
+          chosen = wanted
           await $.fs.write(path('genre'), `${wanted}\n`)
           await restartEngine()
           return `Switching to ${wanted}.`
@@ -267,6 +272,9 @@ export const register: Register = (on, options) => {
       if (applied !== genre || !hasGenreFile) {
         await $.fs.write(path('genre'), `${genre}\n`)
         await $.store.set('genre', genre)
+      } else {
+        const picked = (await $.fs.read(path('genre'))).trim()
+        if (isGenre(picked)) chosen = picked
       }
 
       // A reload kills the engine this session owned: bring it back if music was on.
@@ -427,7 +435,7 @@ export const register: Register = (on, options) => {
         <Select
           key="genre"
           label="genre "
-          value={genre}
+          value={chosen}
           options={GENRES.map(g => ({ value: g, label: g }))}
           onSelect={value => void player?.chooseGenre(value)}
         />
@@ -447,7 +455,7 @@ export const register: Register = (on, options) => {
     )
   })
 
-  // The play bar above the prompt: what's playing plus pause/play, so the
+  // The play bar above the prompt: what's playing, genre and pause/play, so the
   // music can be stopped with one click (or ctrl+x tab, then p) mid-session.
   on('ui.render', { component: 'AbovePrompt' }, async ($, e, next) => {
     if (!showBand || player === null || e.props.hasSurvey || (await read($, bandHiddenAtom))) return next(e)
@@ -455,7 +463,8 @@ export const register: Register = (on, options) => {
     const now = await read($, nowAtom)
     const isOff = status === 'off'
     if (!isOff && status !== 'starting' && now === null) return next(e)
-    const { Box, Text, Button } = $.ui.resolve(e)
+    const { Box, Text, Button, Select } = $.ui.resolve(e)
+    const isStarting = !isOff && now === null
     const toggle = (
       <Button
         key="play-pause"
@@ -466,20 +475,28 @@ export const register: Register = (on, options) => {
     )
     return (
       <Box gap={1}>
+        <Text dimColor>♪</Text>
+        {isStarting ? null : (
+          <Select
+            key="genre"
+            value={chosen}
+            options={GENRES.map(g => ({ value: g, label: g }))}
+            onSelect={value => void player?.chooseGenre(value)}
+          />
+        )}
         {isOff || now === null ? (
-          <Text dimColor>♪ {isOff ? 'paused' : 'starting…'}</Text>
+          <Text dimColor>{isOff ? 'paused' : 'starting…'}</Text>
         ) : now.playing ? (
           <Text>
-            <Text dimColor>♪ {now.genre} </Text>
             {now.arr.map((level, i) =>
               i === now.bar ? <Text inverse>{levelBlock(level)}</Text> : <Text dimColor>{levelBlock(level)}</Text>,
             )}
             <Text dimColor> {energyMeter(now.energy)}</Text>
           </Text>
         ) : (
-          <Text dimColor>♪ {now.genre} · resting</Text>
+          <Text dimColor>resting</Text>
         )}
-        {status === 'starting' && now === null ? null : toggle}
+        {isStarting ? null : toggle}
         <Button key="hide" label="hide" onPress={() => void update($, bandHiddenAtom, () => true)} />
       </Box>
     )
