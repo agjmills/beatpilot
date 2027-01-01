@@ -1,3 +1,10 @@
+# [0.6.0](https://github.com/agjmills/beatpilot/compare/v0.5.2...v0.6.0) (2027-01-01)
+
+
+### Features
+
+* switch genre from the play bar ([86d2f23](https://github.com/agjmills/beatpilot/commit/86d2f23b723328887cb2606a1f19e5ad45f5b2fb))
+
 ## [0.5.2](https://github.com/agjmills/beatpilot/compare/v0.5.1...v0.5.2) (2026-12-31)
 
 
