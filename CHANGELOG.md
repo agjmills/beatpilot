@@ -1,3 +1,10 @@
+# [0.7.0](https://github.com/agjmills/beatpilot/compare/v0.6.0...v0.7.0) (2027-01-01)
+
+
+### Features
+
+* overhaul all eight genre engines ([422861a](https://github.com/agjmills/beatpilot/commit/422861a691350999111d321fa5302ab1c001f8e5))
+
 # [0.6.0](https://github.com/agjmills/beatpilot/compare/v0.5.2...v0.6.0) (2027-01-01)
 
 
