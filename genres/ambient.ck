@@ -13,7 +13,8 @@ if(me.args() > 0) {
     "" => nowPath;
 }
 -1 => int musicSig; // key/scale/seed currently applied (-1 = none yet)
-
+-99 => int REST;
+6.2831853 => float TAU;
 
 // ============ SAMPLE DETECTION ============
 me.dir() + "/../samples/ambient/" => string smpDir;
@@ -23,6 +24,7 @@ me.dir() + "/../samples/ambient/" => string smpDir;
 70.0 => float BPM;
 (60.0 / BPM / 4.0)::second => dur stepDur;
 4 => int SUBSTEPS;
+(60.0 / BPM / 4.0) / SUBSTEPS => float subDt; // seconds per substep
 
 // ============ STATE ============
 0 => int energy;
@@ -36,33 +38,52 @@ me.dir() + "/../samples/ambient/" => string smpDir;
 0.0 => float masterTarget;
 0.8 => float volume;
 0 => int phraseStep;
+0.0 => float tSec;
 
 // ============ FX STATE (occasional tension/release) ============
 0 => int fxType;  // 0=none, 1=hpf_sweep, 2=reverb_wash, 3=shimmer_swell
 0 => int fxBar;
 0 => int fxLen;
+1.0 => float fxShimMul;
 
 // ============ INTRO STATE (call to the dancefloor) ============
 0 => int introActive;
 0 => int introBar;
 0 => int introLen;
 
-// ============ ARP LINE (64 steps = 4 bars of 16 steps) ============
+// ============ LEAD LINE (64 steps = 4 bars of 16 steps) ============
 int arpLine[64];
+0 => int peakStep;
+0 => int cellOpen;
+0 => int keyOff;      // temporary modulation of the form
+0 => int pedalMode;   // 0 = sub follows the chord root, 1 = tonic pedal, 2 = fifth pedal
+0 => int colourOn;
+0 => int formPass;
+0 => int pendEnergy;
+0 => int pendFlag;
+-1 => int leadRep;   // which statement of the motif the current block is; -1 = lead not playing
+0 => int leadBlocks; // lead blocks started so far in this 16-bar pass
 
 // ============ ARRANGEMENT MASK (16 bars) ============
-// 0=drone only, 1=drone+sub, 2=+pad, 3=+shimmer+arp
+// 0=drone only, 1=drone+sub, 2=+pad, 3=+shimmer+lead
 int arrangement[16];
 
-// ============ PHRASE / CHORD PROGRESSION ============
-// Mix of warm and dark progressions
-// 0-1: warm/open, 2-3: minor/cinematic, 4-5: dark/tense
-[[0, 3, 4, 2],   // warm: I-IV-V-III
- [0, 4, 3, 1],   // warm: I-V-IV-II
- [0, 3, 5, 2],   // minor: i-iv-vi-iii (melancholy)
- [0, 4, 1, 3],   // dark: i-v-bII-iv (Zimmer tension)
- [0, 5, 3, 1],   // ominous: i-bVI-iv-bII (descending dread)
- [0, 3, 4, 5]]   // building: i-iv-v-bVI (unresolved)
+// ============ HARMONY ============
+// Chords and melody degrees live in a 7-note scale; the pentatonics use their parent mode.
+[[0,2,4,5,7,9,11],   // 0: major (pentatonic major melody)
+ [0,2,3,5,7,9,10],   // 1: dorian (pentatonic minor melody)
+ [0,2,3,5,7,8,11],   // 2: harmonic minor
+ [0,1,3,5,7,8,10],   // 3: phrygian
+ [0,2,3,5,7,8,10],   // 4: natural minor
+ [0,2,4,5,7,9,11]]   // 5: major
+    @=> int harm[][];
+[[0, 5], [1, 4], [2, 4], [3, 2]] @=> int scalePool[][];
+
+// Chord roots as degrees of the 7-note scale; the chords actually used are filtered per scale
+[[0, 3, 4, 5], [0, 5, 3, 4], [0, 4, 5, 3], [0, 3, 5, 4], [0, 5, 4, 3],
+ [0, 2, 5, 4], [0, 4, 5, 2], [0, 5, 1, 4], [0, 4, 1, 5], [0, 2, 1, 4],
+ [0, 2, 3, 6], [0, 6, 3, 4], [0, 4, 6, 3], [0, 3, 4, 6], [0, 6, 4, 2],
+ [0, 5, 6, 3], [0, 1, 6, 5], [0, 5, 2, 3], [0, 3, 2, 5], [0, 5, 4, 1]]
     @=> int progs[][];
 0 => int progIdx;
 0 => int chordIdx;
@@ -70,48 +91,191 @@ int arrangement[16];
 0 => int phraseBar;
 0 => int phraseRepeat;
 int chordSub[4];
-0 => int mood;  // 0=warm, 1=dark — affects scale choice and tension
+int chordLen[4];
+int chordBegin[4];
+0 => int mood;  // 0=warm, 1=dark
 
-// ============ AUTO-EVOLUTION ============
-// 0=normal, 1=thin, 2=swell, 3=shimmer, 4=full, 5=tension, 6=release
-0 => int autoSection;
-0 => int autoSectionBar;
-0 => int autoActive;
-[0, 10, 8, 6, 2, 8, 4] @=> int autoSectionLen[];
-// Cycle: normal → thin → swell → tension → shimmer → release → normal
-[1, 2, 5, 6, 0, 3, 4] @=> int autoNextSection[];
+fun float jitter(int n) {
+    (n * 1103515245 + 12345) & 0x7fffffff => int h;
+    return ((h >> 8) % 1001 - 500) / 10000.0;
+}
 
-// ============ MASTER BUS + REVERB ============
-Gain masterOut => HPF fxHPF => dac;
-20.0 => fxHPF.freq; 0.5 => fxHPF.Q;
-Gain master => Gain dryOut => masterOut;
-0.0 => master.gain;
+fun int floorDiv(int a, int b) {
+    a / b => int q;
+    if((a % b != 0) && ((a < 0) != (b < 0))) q - 1 => q;
+    return q;
+}
 
-// Multi-tap delay reverb — 4 taps with feedback for diffuse wash
-master => DelayL rv1 => Gain rvFb1 => LPF rvF1 => Gain rvMix => masterOut;
-master => DelayL rv2 => Gain rvFb2 => LPF rvF2 => rvMix;
-master => DelayL rv3 => Gain rvFb3 => LPF rvF3 => rvMix;
-master => DelayL rv4 => Gain rvFb4 => LPF rvF4 => rvMix;
-// Cross-feed for density
-rvFb1 => rv3; rvFb2 => rv4; rvFb3 => rv1; rvFb4 => rv2;
-// Tap times: prime-ish ratios to avoid metallic resonance
-0.15::second => rv1.max; 0.1347::second => rv1.delay;
-0.2::second => rv2.max; 0.1781::second => rv2.delay;
-0.25::second => rv3.max; 0.2311::second => rv3.delay;
-0.35::second => rv4.max; 0.3109::second => rv4.delay;
-// Feedback + darkening
-0.45 => rvFb1.gain; 0.43 => rvFb2.gain; 0.41 => rvFb3.gain; 0.40 => rvFb4.gain;
-2200.0 => rvF1.freq; 2000.0 => rvF2.freq; 1800.0 => rvF3.freq; 1600.0 => rvF4.freq;
-0.25 => rvMix.gain; // reverb wet level
-0.75 => dryOut.gain; // dry level
+fun int floorMod(int a, int b) {
+    return a - floorDiv(a, b) * b;
+}
+
+fun int note(int degree, int octave) {
+    harm[scaleType] @=> int scl[];
+    floorDiv(degree, 7) => int oct;
+    floorMod(degree, 7) => int d;
+    return key + keyOff + octave * 12 + scl[d] + oct * 12;
+}
+
+fun int triadOk(int root) {
+    note(root, 0) => int r;
+    note(root + 2, 0) - r => int third;
+    note(root + 4, 0) - r => int fifth;
+    return (third == 3 || third == 4) && fifth == 7;
+}
+
+fun int rootOk(int root) {
+    floorMod(root, 7) => int d;
+    if(scaleType == 0 && (d == 3 || d == 6)) return 0;
+    if(scaleType == 1 && (d == 1 || d == 5)) return 0;
+    return 1;
+}
+
+fun int chordOk(int root) {
+    return triadOk(root) && rootOk(root);
+}
+
+fun int progOk(int p) {
+    for(0 => int i; i < 4; i++) if(!chordOk(progs[p][i])) return 0;
+    return 1;
+}
+
+fun void voiceLead(int v[], int root, int lo, int hi) {
+    int pc[3];
+    for(0 => int i; i < 3; i++) note(root + 2 * i, 0) % 12 => pc[i];
+    1000000.0 => float best;
+    int bv[3];
+    for(lo => int a; a <= hi; a++) {
+        for(a + 1 => int b; b <= hi; b++) {
+            for(b + 1 => int c; c <= hi; c++) {
+                a % 12 => int x; b % 12 => int y; c % 12 => int z;
+                if(x == y || y == z || x == z) continue;
+                0 => int hit;
+                for(0 => int i; i < 3; i++) if(pc[i] == x || pc[i] == y || pc[i] == z) hit++;
+                if(hit < 3) continue;
+                if(c - a > 14) continue;
+                Math.abs(a - v[0]) + Math.abs(b - v[1]) + Math.abs(c - v[2]) => float cost;
+                cost + Math.fabs((a + b + c) / 3.0 - 61.0) * 0.7 => cost;
+                if(cost < best) { cost => best; a => bv[0]; b => bv[1]; c => bv[2]; }
+            }
+        }
+    }
+    for(0 => int i; i < 3; i++) bv[i] => v[i];
+}
+
+// ============ MASTER BUS ============
+Gain masterL => HPF fxHPFL => DelayL wowL => Dyno limL => dac.left;
+Gain masterR => HPF fxHPFR => DelayL wowR => Dyno limR => dac.right;
+0.03::second => wowL.max => wowR.max;
+0.008::second => wowL.delay => wowR.delay;
+20.0 => fxHPFL.freq; 0.5 => fxHPFL.Q;
+20.0 => fxHPFR.freq; 0.5 => fxHPFR.Q;
+limL.limit(); 0.7 => limL.thresh; 5::ms => limL.attackTime; 100::ms => limL.releaseTime;
+limR.limit(); 0.7 => limR.thresh; 5::ms => limR.attackTime; 100::ms => limR.releaseTime;
+Gain voiceL => masterL;
+Gain voiceR => masterR;
+20.0 => float hpfTarget;
+20.0 => float hpfCur;
+
+fun void setHPF(float f) {
+    f => fxHPFL.freq;
+    f => fxHPFR.freq;
+}
+
+fun void hpfGlide() {
+    while(true) {
+        hpfCur + (hpfTarget - hpfCur) * 0.0247 => hpfCur;
+        setHPF(hpfCur);
+        1::ms => now;
+    }
+}
+spork ~ hpfGlide();
+
+// Tape wow and flutter: a slowly modulated master delay, decorrelated per channel
+fun void tapeWow() {
+    while(true) {
+        now / second => float t;
+        (0.008 + 0.0005 * Math.sin(TAU * t / 1.7) + 0.00025 * Math.sin(TAU * t / 5.3 + 1.0)
+               + 0.00003 * Math.sin(TAU * t / 0.14))::second => wowL.delay;
+        (0.008 + 0.0005 * Math.sin(TAU * t / 1.9 + 2.0) + 0.00025 * Math.sin(TAU * t / 4.7)
+               + 0.00003 * Math.sin(TAU * t / 0.16 + 1.0))::second => wowR.delay;
+        5::ms => now;
+    }
+}
+spork ~ tapeWow();
+
+// Tape hiss and air
+Noise hissNL => HPF hissHL => Gain hissGL => masterL;
+Noise hissNR => HPF hissHR => Gain hissGR => masterR;
+5000.0 => hissHL.freq; 5000.0 => hissHR.freq;
+0.0 => hissGL.gain; 0.0 => hissGR.gain;
+0.007 => float hissLv;
+0.0 => float mgHiss;
+
+fun float sm(float cur, float tgt, float tau) {
+    return cur + (tgt - cur) * (1.0 - Math.exp(-subDt / tau));
+}
+
+// ============ REVERB ============
+// Four-line feedback network (Householder mix), damped in the loop, wet tapped at the
+// delay outputs: lines 1 and 3 feed the left channel, 2 and 4 the right.
+Gain rvSend => HPF rvHP => Gain rvPre;
+220.0 => rvHP.freq; 0.7 => rvHP.Q;
+DelayL rvD[4]; LPF rvLP[4]; Gain rvG[4]; Gain rvIn[4]; Gain rvC[16];
+Gain rvOutL => masterL;
+Gain rvOutR => masterR;
+[0.0966, 0.1227, 0.1505, 0.1885] @=> float rvBase[];
+[2800.0, 2600.0, 2400.0, 2200.0] @=> float rvCut[];
+for(0 => int i; i < 4; i++) {
+    rvPre => rvIn[i] => rvD[i];
+    0.3::second => rvD[i].max;
+    rvBase[i]::second => rvD[i].delay;
+    rvD[i] => rvLP[i] => rvG[i];
+    rvCut[i] => rvLP[i].freq; 0.5 => rvLP[i].Q;
+    for(0 => int j; j < 4; j++) {
+        rvG[i] => rvC[i * 4 + j] => rvIn[j];
+        if(i == j) 0.5 => rvC[i * 4 + j].gain; else -0.5 => rvC[i * 4 + j].gain;
+    }
+}
+rvD[0] => rvOutL; rvD[2] => rvOutL;
+rvD[1] => rvOutR; rvD[3] => rvOutR;
+0.78 => float rvFbBase;
+0.34 => float rvWetBase;
+rvFbBase => float rvFbT; rvFbBase => float rvFbC;
+rvWetBase => float rvWetT; rvWetBase => float rvWetC;
+for(0 => int i; i < 4; i++) rvFbC => rvG[i].gain;
+rvWetC => rvOutL.gain; rvWetC => rvOutR.gain;
+
+fun void rvModulate() {
+    while(true) {
+        now / second => float t;
+        for(0 => int i; i < 4; i++)
+            (rvBase[i] + 0.0006 * Math.sin(TAU * t / (11.0 + 4.7 * i) + i))::second => rvD[i].delay;
+        10::ms => now;
+    }
+}
+spork ~ rvModulate();
 
 // ============ SAMPLE BUFFERS (textural percussion) ============
-SndBuf smpTriangle => Gain smpTriangleG => master;
-SndBuf smpBelltree => Gain smpBelltreeG => master;
-SndBuf smpSizzle => Gain smpSizzleG => master;
-SndBuf smpShaker => Gain smpShakerG => master;
+SndBuf smpTriangle => Gain smpTriangleG => Pan2 smpTriangleP;
+SndBuf smpBelltree => Gain smpBelltreeG => Pan2 smpBelltreeP;
+SndBuf smpSizzle => Gain smpSizzleG => Pan2 smpSizzleP;
+SndBuf smpShaker => Gain smpShakerG => Pan2 smpShakerP;
+SndBuf smpWash => Gain smpWashG => Pan2 smpWashP;
+SndBuf smpCabasa => Gain smpCabasaG => Pan2 smpCabasaP;
+SndBuf smpBells => Gain smpBellsG => Pan2 smpBellsP;
+-0.3 => smpTriangleP.pan; 0.3 => smpBelltreeP.pan;
+0.4 => smpSizzleP.pan; -0.4 => smpShakerP.pan;
+0.0 => smpWashP.pan; 0.35 => smpCabasaP.pan; -0.35 => smpBellsP.pan;
+Gain smpSnd => rvSend;
+0.6 => smpSnd.gain;
+[smpTriangleP, smpBelltreeP, smpSizzleP, smpShakerP, smpWashP, smpCabasaP, smpBellsP] @=> Pan2 smpPans[];
+for(0 => int i; i < 7; i++) { smpPans[i].left => voiceL; smpPans[i].right => voiceR; }
+smpTriangleG => smpSnd; smpBelltreeG => smpSnd; smpSizzleG => smpSnd; smpShakerG => smpSnd;
+smpWashG => smpSnd; smpCabasaG => smpSnd; smpBellsG => smpSnd;
 0.0 => smpTriangleG.gain; 0.0 => smpBelltreeG.gain;
 0.0 => smpSizzleG.gain; 0.0 => smpShakerG.gain;
+0.0 => smpWashG.gain; 0.0 => smpCabasaG.gain; 0.0 => smpBellsG.gain;
 
 FileIO smpTest;
 if(smpTest.open(smpDir + "triangle.wav", FileIO.READ)) {
@@ -120,214 +284,272 @@ if(smpTest.open(smpDir + "triangle.wav", FileIO.READ)) {
     smpBelltree.read(smpDir + "belltree.wav");
     smpSizzle.read(smpDir + "sizzle.wav");
     smpShaker.read(smpDir + "shaker.wav");
+    smpWash.read(smpDir + "cymbal_wash.wav");
+    smpCabasa.read(smpDir + "cabasa.wav");
+    smpBells.read(smpDir + "sleighbells.wav");
     smpTriangle.samples() => smpTriangle.pos;
     smpBelltree.samples() => smpBelltree.pos;
     smpSizzle.samples() => smpSizzle.pos;
     smpShaker.samples() => smpShaker.pos;
+    smpWash.samples() => smpWash.pos;
+    smpCabasa.samples() => smpCabasa.pos;
+    smpBells.samples() => smpBells.pos;
     1 => useSamples;
     <<< "Beatpilot [ambient]: samples loaded" >>>;
 } else {
     <<< "Beatpilot [ambient]: no samples found, using synthesis" >>>;
 }
 
-// ============ SCALES ============
-// 0: pentatonic major (safe, bright)
-// 1: minor pentatonic (mellow)
-// 2: harmonic minor (dark, cinematic — that raised 7th)
-// 3: phrygian (ominous — half-step root, Zimmer territory)
-// 4: minor (natural)
-// 5: whole-half diminished (maximum tension)
-[[0,2,4,7,9], [0,3,5,7,10], [0,2,3,5,7,8,11], [0,1,3,5,7,8,10], [0,2,3,5,7,8,10], [0,1,3,4,6,7,9,10], [0,2,4,5,7,9,11]] @=> int scales[][];
-// 6: major (warm, real triads)
-
-fun int note(int degree, int octave) {
-    scales[scaleType] @=> int scl[];
-    scl.cap() => int n;
-    degree / n => int oct;
-    degree % n => int d;
-    if(d < 0) { d + n => d; oct - 1 => oct; }
-    return key + octave * 12 + scl[d] + oct * 12;
-}
-
-// Voice-led triad: move each voice to the nearest tone of the new chord
-// (all 3 chord tones covered), kept inside lo..hi. Writes MIDI into v[].
-fun void voiceLead(int v[], int root, int lo, int hi) {
-    int t[3];
-    for(0 => int i; i < 3; i++) note(root + 2 * i, 0) % 12 => t[i];
-    [[0,1,2],[0,2,1],[1,0,2],[1,2,0],[2,0,1],[2,1,0]] @=> int perms[][];
-    999999 => int best; int bv[3];
-    for(0 => int p; p < 6; p++) {
-        0 => int cost; int cv[3];
-        for(0 => int i; i < 3; i++) {
-            t[perms[p][i]] => int pc;
-            // nearest pitch with this pitch class to the old voice
-            v[i] - ((v[i] - pc) % 12 + 12) % 12 => int c;
-            if(v[i] - c > 6) c + 12 => c;
-            while(c < lo) c + 12 => c;
-            while(c > hi) c - 12 => c;
-            c => cv[i];
-            Math.abs(c - v[i]) +=> cost;
-        }
-        // avoid unisons between voices
-        if(cv[0] == cv[1] || cv[1] == cv[2] || cv[0] == cv[2]) 100 +=> cost;
-        if(cost < best) { cost => best; for(0 => int i; i < 3; i++) cv[i] => bv[i]; }
-    }
-    for(0 => int i; i < 3; i++) bv[i] => v[i];
-}
+0.125 => float droneLv;
+0.030 => float subLv;
+0.50 => float padLv;
+0.15 => float shimLv;
+0.11 => float arpLv;
+0.22 => float strLv;
+0.028 => float texLv;
 
 // ============ DRONE (layered: FM + warm TriOsc) ============
-// FM layer — glassy overtones
-SinOsc droneMod => SinOsc droneCarr => LPF droneFilt => Gain droneG => master;
+SinOsc droneMod => SinOsc droneCarr => LPF droneFilt => Gain droneG => Pan2 droneP;
 2 => droneCarr.sync;
 0.25 => droneCarr.gain;
 20.0 => droneMod.gain;
 300.0 => droneFilt.freq; 0.5 => droneFilt.Q;
 0.0 => droneG.gain;
-// Warm layer — detuned triangle pair
 TriOsc droneWarm1 => LPF droneWF => droneG;
 TriOsc droneWarm2 => droneWF;
 0.15 => droneWarm1.gain; 0.15 => droneWarm2.gain;
 400.0 => droneWF.freq; 0.6 => droneWF.Q;
+droneP.left => voiceL; droneP.right => voiceR;
+droneG => Gain droneSnd => rvSend;
+0.2 => droneSnd.gain;
 0.0 => float droneAmpTarget;
 0.0 => float droneAmpCurrent;
 20.0 => float droneModTarget;
 
 // ============ SUB DRONE ============
-TriOsc subDrone => LPF subFilt => Gain subG => master;
+TriOsc subDrone => LPF subFilt => Gain subG => Pan2 subP;
+SinOsc subSin => subFilt;
+0.6 => subSin.gain;
 200.0 => subFilt.freq; 1.0 => subFilt.Q;
 0.0 => subG.gain;
+subP.left => voiceL; subP.right => voiceR;
 0.0 => float subAmpTarget;
 0.0 => float subAmpCurrent;
 
-// ============ PAD (detuned tri pairs x3 = 6 oscillators for warmth) ============
-TriOsc pad1a => LPF padFilt => Gain padG => master;
-TriOsc pad1b => padFilt;
-TriOsc pad2a => padFilt;
-TriOsc pad2b => padFilt;
-TriOsc pad3a => padFilt;
-TriOsc pad3b => padFilt;
-0.15 => pad1a.gain; 0.15 => pad1b.gain;
-0.15 => pad2a.gain; 0.15 => pad2b.gain;
-0.12 => pad3a.gain; 0.12 => pad3b.gain;
-1200.0 => padFilt.freq; 0.7 => padFilt.Q;
-0.0 => padG.gain;
+// ============ PAD (detuned tri pairs x3, two banks crossfaded at chord changes) ============
+// a-sides feed the left filter, b-sides the right.
+TriOsc padO[12]; Gain padBG[4];
+LPF padFiltL => Gain padGL => Pan2 padPL;
+LPF padFiltR => Gain padGR => Pan2 padPR;
+for(0 => int bk; bk < 2; bk++) {
+    for(0 => int sd; sd < 2; sd++) {
+        if(sd == 0) padBG[bk * 2 + sd] => padFiltL; else padBG[bk * 2 + sd] => padFiltR;
+        for(0 => int v; v < 3; v++) {
+            padO[bk * 6 + v * 2 + sd] => padBG[bk * 2 + sd];
+            if(v == 2) 0.12 => padO[bk * 6 + v * 2 + sd].gain; else 0.15 => padO[bk * 6 + v * 2 + sd].gain;
+        }
+    }
+}
+1.0 => padBG[0].gain; 1.0 => padBG[1].gain; 0.0 => padBG[2].gain; 0.0 => padBG[3].gain;
+1000.0 => padFiltL.freq; 0.7 => padFiltL.Q;
+1000.0 => padFiltR.freq; 0.7 => padFiltR.Q;
+-0.4 => padPL.pan; 0.4 => padPR.pan;
+0.0 => padGL.gain; 0.0 => padGR.gain;
+padPL.left => voiceL; padPL.right => voiceR;
+padPR.left => voiceL; padPR.right => voiceR;
+padGL => Gain padSnd => rvSend; padGR => padSnd;
+0.5 => padSnd.gain;
 0.0 => float padAmpTarget;
 0.0 => float padAmpCurrent;
-1200.0 => float padFiltTarget;
+1000.0 => float padFiltTarget;
 0.0 => float padLfoPhase;
 0.0 => float padBreathPhase;
 [55, 59, 62] @=> int padV[];  // voice-led pad voices (MIDI), moved by voiceLead()
-float padF[3]; float padT[3];  // current / target base freq per pad voice
-float shimF[3]; float shimT[3];
+float padBase[6]; float padT[3];  // base freq per bank voice; target of the incoming chord
+0 => int padBank;
+1.0 => float padXf;               // crossfade progress to the current bank
+float shimBank[6]; float shimT[3];
 -99 => int voicedRoot;         // chordRoot the pad + shimmer are currently voiced for
 0.0 => float droneT; 0.0 => float subT; // drone/sub glide targets (Hz)
 0 => int arrLvl;               // effective arrangement level (mask + energy)
 
 // ============ SHIMMER (chord cluster, not single tone) ============
-SinOsc shim1 => LPF shimFilt => Gain shimG => master;
-SinOsc shim2 => shimFilt;
-SinOsc shim3 => shimFilt;
-0.2 => shim1.gain; 0.15 => shim2.gain; 0.12 => shim3.gain;
-3000.0 => shimFilt.freq; 0.5 => shimFilt.Q;
-0.0 => shimG.gain;
+SinOsc shimO[8]; Gain shimBG[4];
+LPF shimFiltL => Gain shimGL => Pan2 shimPL;
+LPF shimFiltR => Gain shimGR => Pan2 shimPR;
+[0.2, 0.15, 0.15, 0.12] @=> float shimOG[];
+for(0 => int bk; bk < 2; bk++) {
+    for(0 => int sd; sd < 2; sd++) {
+        if(sd == 0) shimBG[bk * 2 + sd] => shimFiltL; else shimBG[bk * 2 + sd] => shimFiltR;
+        shimO[bk * 4 + sd * 2] => shimBG[bk * 2 + sd];
+        shimO[bk * 4 + sd * 2 + 1] => shimBG[bk * 2 + sd];
+        shimOG[sd * 2] => shimO[bk * 4 + sd * 2].gain;
+        shimOG[sd * 2 + 1] => shimO[bk * 4 + sd * 2 + 1].gain;
+    }
+}
+1.0 => shimBG[0].gain; 1.0 => shimBG[1].gain; 0.0 => shimBG[2].gain; 0.0 => shimBG[3].gain;
+3000.0 => shimFiltL.freq; 0.5 => shimFiltL.Q;
+3000.0 => shimFiltR.freq; 0.5 => shimFiltR.Q;
+-0.35 => shimPL.pan; 0.35 => shimPR.pan;
+0.0 => shimGL.gain; 0.0 => shimGR.gain;
+shimPL.left => voiceL; shimPL.right => voiceR;
+shimPR.left => voiceL; shimPR.right => voiceR;
+shimGL => Gain shimSnd => rvSend; shimGR => shimSnd;
+0.8 => shimSnd.gain;
 0.0 => float shimAmpTarget;
 0.0 => float shimAmpCurrent;
 
-// ============ STRINGS (sparse, cinematic — Zimmer-style long tones) ============
-// Detuned TriOsc pairs for warmth, very slow attack, played rarely
-TriOsc str1a => LPF strFilt => Gain strG => master;
-TriOsc str1b => strFilt;
-TriOsc str2a => strFilt;
-TriOsc str2b => strFilt;
+// ============ STRINGS (sparse, cinematic long tones) ============
+TriOsc str1a => LPF strFiltL => Gain strGL => Pan2 strPL;
+TriOsc str2a => strFiltL;
+TriOsc str1b => LPF strFiltR => Gain strGR => Pan2 strPR;
+TriOsc str2b => strFiltR;
 0.15 => str1a.gain; 0.14 => str1b.gain;
 0.12 => str2a.gain; 0.11 => str2b.gain;
-1800.0 => strFilt.freq; 0.6 => strFilt.Q;
-0.0 => strG.gain;
+1800.0 => strFiltL.freq; 0.6 => strFiltL.Q;
+1800.0 => strFiltR.freq; 0.6 => strFiltR.Q;
+-0.3 => strPL.pan; 0.3 => strPR.pan;
+0.0 => strGL.gain; 0.0 => strGR.gain;
+strPL.left => voiceL; strPL.right => voiceR;
+strPR.left => voiceL; strPR.right => voiceR;
+strGL => Gain strSnd => rvSend; strGR => strSnd;
+0.7 => strSnd.gain;
 0.0 => float strAmpTarget;
 0.0 => float strAmpCurrent;
-0.0 => float strFiltTarget;
-1800.0 => strFiltTarget;
+1800.0 => float strFiltTarget;
 0.0 => float strF1; 0.0 => float strF2; 0.0 => float strT1; 0.0 => float strT2;
 
-// ============ ARPEGGIO (sparse plucks with longer delay wash) ============
-// Two round-robin voices (detuned sine pairs) so a ringing note is never
-// re-pitched mid-sound; soft attack, ~3s bell decay, dotted-quarter echoes.
-Gain arpBus => LPF arpFilt => Gain arpG => master;
-SinOsc arpA[2]; SinOsc arpB[2]; Gain arpEnvG[2];
-float arpEnv[2]; float arpPeak[2]; int arpAtk[2];
-for(0 => int i; i < 2; i++) {
-    arpA[i] => arpEnvG[i]; arpB[i] => arpEnvG[i]; arpEnvG[i] => arpBus;
-    0.5 => arpA[i].gain; 0.5 => arpB[i].gain; 0.0 => arpEnvG[i].gain;
+// ============ LEAD (bell notes: detuned sine pairs, ADSR per voice) ============
+// Four round-robin voices so a ringing note is never re-pitched mid-sound.
+Gain arpBus => LPF arpFilt => Gain arpG => Pan2 arpP;
+SinOsc arpA[4]; SinOsc arpB[4]; ADSR arpEnv[4]; Gain arpPk[4];
+for(0 => int i; i < 4; i++) {
+    arpA[i] => arpEnv[i]; arpB[i] => arpEnv[i]; arpEnv[i] => arpPk[i] => arpBus;
+    0.5 => arpA[i].gain; 0.5 => arpB[i].gain; 0.0 => arpPk[i].gain;
+    arpEnv[i].set(14::ms, 2800::ms, 0.0, 300::ms);
 }
 0 => int arpVoice;
 2400.0 => arpFilt.freq; 0.6 => arpFilt.Q;
 0.0 => arpG.gain;
-// Lead delay: dotted quarter, darkened feedback
-arpG => DelayL leadDly => LPF leadLP => Gain leadFb => leadDly;
-leadLP => Gain leadOut => master;
-(60.0 / BPM * 0.75)::second => leadDly.max => leadDly.delay;
-1800.0 => leadLP.freq; 0.45 => leadFb.gain; 0.55 => leadOut.gain;
+arpP.left => voiceL; arpP.right => voiceR;
+arpG => Gain arpSnd => rvSend;
+0.5 => arpSnd.gain;
+// Dotted-quarter ping-pong delay: wet tapped at the delay outputs, outside the feedback path
+DelayL leadDlyA; DelayL leadDlyB; LPF leadLPA; LPF leadLPB;
+Gain leadFbA; Gain leadFbB; Gain leadOutA; Gain leadOutB;
+Pan2 leadPA; Pan2 leadPB;
+arpG => leadDlyA => leadLPA => leadFbA => leadDlyB => leadLPB => leadFbB => leadDlyA;
+leadDlyA => leadOutA => leadPA;
+leadDlyB => leadOutB => leadPB;
+(60.0 / BPM * 0.75)::second => leadDlyA.max => leadDlyA.delay;
+(60.0 / BPM * 0.75)::second => leadDlyB.max => leadDlyB.delay;
+1800.0 => leadLPA.freq; 1800.0 => leadLPB.freq;
+0.55 => leadFbA.gain; 0.55 => leadFbB.gain;
+0.45 => leadOutA.gain; 0.45 => leadOutB.gain;
+-0.6 => leadPA.pan; 0.6 => leadPB.pan;
+leadPA.left => voiceL; leadPA.right => voiceR;
+leadPB.left => voiceL; leadPB.right => voiceR;
 0.0 => float arpAmpTarget;
 0.0 => float arpAmpCurrent;
 5 => int melOct;   // melody octave, chosen per chord to keep it in ~C4-C6
--99 => int lastStrNote;
--99 => int lastMelNote;
+REST => int lastStrNote;
+REST => int lastMelNote;
+-1 => int lastDropBar;
 
-// ============ TEXTURE (filtered noise breath) ============
-Noise texN => BPF texBP => Gain texG => master;
-800.0 => texBP.freq; 3.0 => texBP.Q;
-0.0 => texG.gain;
+// ============ TEXTURE (filtered noise breath, decorrelated L/R) ============
+Noise texNL => BPF texBPL => Gain texGL => voiceL;
+Noise texNR => BPF texBPR => Gain texGR => voiceR;
+800.0 => texBPL.freq; 3.0 => texBPL.Q;
+800.0 => texBPR.freq; 3.0 => texBPR.Q;
+0.0 => texGL.gain; 0.0 => texGR.gain;
 0.0 => float texAmpTarget;
 0.0 => float texAmpCurrent;
+800.0 => float texBPT;
 
-// ============ TENSION RUMBLE (low noise + sine throb) ============
-Noise rumbleN => LPF rumbleFilt => Gain rumbleG => master;
-SinOsc rumbleSin => rumbleG;
-60.0 => rumbleFilt.freq; 2.5 => rumbleFilt.Q;
-0.2 => rumbleN.gain;
-0.3 => rumbleSin.gain;
-30.0 => rumbleSin.freq;
-0.0 => rumbleG.gain;
-0.0 => float rumbleAmpTarget;
-0.0 => float rumbleAmpCurrent;
+// ============ PING BELLS (own 43-step loop, so alignments with the 64-step motif recur rarely) ============
+SinOsc pngA[2]; SinOsc pngB[2]; ADSR pngEnv[2]; Gain pngPk[2];
+Gain pngBus => LPF pngFilt => Gain pngG => Pan2 pngP;
+2800.0 => pngFilt.freq; 0.5 => pngFilt.Q;
+for(0 => int i; i < 2; i++) {
+    pngA[i] => pngEnv[i]; pngB[i] => pngEnv[i]; pngEnv[i] => pngPk[i] => pngBus;
+    0.5 => pngA[i].gain; 0.5 => pngB[i].gain; 0.0 => pngPk[i].gain;
+    pngEnv[i].set(20::ms, 4200::ms, 0.0, 300::ms);
+}
+0.0 => pngG.gain;
+pngP.left => voiceL; pngP.right => voiceR;
+pngG => Gain pngSnd => rvSend;
+0.7 => pngSnd.gain;
+0.08 => float pngLv;
+0.0 => float pngAmpTarget;
+0.0 => float pngAmpCurrent;
+0 => int pngVoice;
 
 // ============ GENERATE ARRANGEMENT ============
-// Three types based on seed: 0=gradual build, 1=wave, 2=sparse
+// A six-pass form (statement, development, fuller in a new key, breakdown, return, outro) that
+// advances only while events arrive; the cell is the same throughout.
 fun void generateArrangement() {
-    seed % 3 => int arrType;
-    if(arrType == 0) {
-        // Gradual build: drone only -> full, then reset
-        [0, 0, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 2, 2, 1, 1] @=> int gb[];
-        for(0 => int i; i < 16; i++) gb[i] => arrangement[i];
-    } else if(arrType == 1) {
-        // Wave: builds, strips, builds again
-        [1, 1, 2, 2, 3, 3, 3, 3, 1, 1, 2, 2, 3, 3, 3, 3] @=> int wv[];
-        for(0 => int i; i < 16; i++) wv[i] => arrangement[i];
-    } else {
-        // Sparse: mostly minimal with occasional full moments
-        [0, 0, 1, 1, 2, 2, 2, 2, 0, 1, 1, 2, 3, 3, 3, 3] @=> int sp[];
-        for(0 => int i; i < 16; i++) sp[i] => arrangement[i];
+    [[1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 2, 2, 2, 2],   // 0 statement
+     [1, 1, 1, 1, 3, 3, 3, 3, 2, 2, 2, 2, 3, 3, 3, 3],   // 1 development
+     [3, 3, 3, 3, 3, 3, 3, 3, 2, 2, 2, 2, 3, 3, 3, 3],   // 2 fuller, key up a fourth
+     [0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 2, 2, 2, 2],   // 3 breakdown, builds into the return
+     [3, 3, 3, 3, 3, 3, 3, 3, 2, 2, 2, 2, 3, 3, 3, 3],   // 4 return
+     [2, 2, 2, 2, 1, 1, 1, 1, 0, 0, 0, 0, 1, 1, 1, 1]]   // 5 outro
+        @=> int tpl[][];
+    [[6, 2, 6, 2], [8, 4, 2, 2], [4, 6, 2, 4], [2, 6, 4, 4], [4, 4, 4, 4]] @=> int lens[][];
+    phraseRepeat % 6 => formPass;
+    -1 => int li;
+    if(formPass == 0 || formPass == 4) 4 => li;
+    else if(formPass == 3) 1 => li;
+    else if(formPass == 5) 0 => li;
+    else (seed / 7 + formPass) % 4 => li;
+    for(0 => int i; i < 16; i++) tpl[formPass][i] => arrangement[i];
+    0 => int acc;
+    for(0 => int i; i < 4; i++) {
+        lens[li][i] => chordLen[i];
+        acc => chordBegin[i];
+        lens[li][i] +=> acc;
     }
+    0 => keyOff;
+    if(formPass == 2) 5 => keyOff;
+    0 => pedalMode;
+    if(formPass == 1 || formPass == 5) 1 => pedalMode;
+    if(formPass == 3) 2 => pedalMode;
+    if(formPass == 0) 0 => colourOn; else 1 => colourOn;
 }
 
-// ============ GENERATE ARP LINE ============
-// Places chord tones at musical positions across 64 steps (4 bars x 16 steps)
-// Sparse: 2-3 notes per bar, consonant with each chord
+fun int snapDeg(int d) {
+    floorMod(d, 7) => int r;
+    if(r == 1 || r == 3 || r == 5) return d - 1;
+    if(r == 6) return d + 1;
+    return d;
+}
+
+// ============ GENERATE LEAD LINE ============
+// Cell-based 4-bar phrase, stored as scale degrees relative to chordRoot so it follows the
+// harmony. Wide ambient spacing.
 fun void generateArp() {
-    // Cell-based 4-bar phrase, stored as scale degrees RELATIVE to chordRoot
-    // (-99 = rest) so it follows the harmony. Wide ambient spacing.
-    for(0 => int i; i < 64; i++) -99 => arpLine[i];
+    for(0 => int i; i < 64; i++) REST => arpLine[i];
     [0, 2, 4, 2] @=> int startPool[];
     [1, 2, -1, 2, 1, -2] @=> int leapPool[];
     [-1, 0, 1, -1, 0] @=> int resPool[];
     [[0, 6, 10], [0, 4, 10], [2, 8, 12], [0, 8, 12]] @=> int rhy[][];
     startPool[seed % 4] => int c0;
-    leapPool[(seed / 4) % 6] => int leap1;
-    resPool[(seed / 24) % 5] => int resolve;
+    leapPool[(seed / 5) % 6] => int leap1;
+    resPool[(seed / 31) % 5] => int resolve;
     c0 + leap1 => int c1;
     c1 + resolve => int c2;
     rhy[(seed / 3) % 4] @=> int r[];
-    (seed / 7) % 3 => int varType;
+    // strong-beat notes snap to chord tones when played, so the cell must stay three distinct
+    // pitches after snapping or the variations are inaudible
+    for(0 => int k; k < 8; k++) {
+        c0 => int e0; c1 => int e1; c2 => int e2;
+        if(r[0] % 8 == 0) snapDeg(c0) => e0;
+        if(r[1] % 8 == 0) snapDeg(c1) => e1;
+        if(r[2] % 8 == 0) snapDeg(c2) => e2;
+        if(e0 != e1 && e1 != e2 && e0 != e2) break;
+        if(e0 == e1) c1 + 1 => c1; else c2 + 1 => c2;
+    }
+    (seed / 11) % 3 => int varType;
     // Bar 1: statement
     c0 => arpLine[r[0]]; c1 => arpLine[r[1]]; c2 => arpLine[r[2]];
     // Bar 2: variation (up a 3rd / inverted / retrograde)
@@ -338,11 +560,15 @@ fun void generateArp() {
     } else {
         c2 => arpLine[16 + r[0]]; c1 => arpLine[16 + r[1]]; c0 => arpLine[16 + r[2]];
     }
-    // Bar 3: cell higher, then an approach note from below into bar 4
+    // Bar 3: cell higher, then an approach note into bar 4 (from above when the cell has climbed)
     c0 + 2 => arpLine[32 + r[0]]; c1 + 2 => arpLine[32 + r[1]]; c2 + 2 => arpLine[32 + r[2]];
-    c0 - 1 => arpLine[32 + 14];
-    // Bar 4: half the cell, resolve to the chord root
-    c0 => arpLine[48]; c1 => arpLine[48 + r[1]]; 0 => arpLine[48 + 12];
+    if(c2 + 2 > c0 + 3) c0 + 1 => arpLine[32 + 14]; else c0 - 1 => arpLine[32 + 14];
+    32 + r[0] => peakStep;
+    if(arpLine[32 + r[1]] > arpLine[peakStep]) 32 + r[1] => peakStep;
+    if(arpLine[32 + r[2]] > arpLine[peakStep]) 32 + r[2] => peakStep;
+    // Bar 4: half the cell, resolve to the chord root nearest the cell's last note
+    c0 => arpLine[48]; c1 => arpLine[48 + r[1]]; floorDiv(c1 + 3, 7) * 7 => arpLine[48 + 12];
+    c0 => cellOpen;
 }
 
 // Effective arrangement level: the mask, shaped by energy
@@ -357,38 +583,96 @@ fun int effLevel(int bar) {
     return lv;
 }
 
-// 1 if a melody pitch is a non-chord tone a semitone from a chord tone
-// (a b9 against the sustained pad rings for seconds with sine bells)
 fun int clashes(int midi) {
     for(0 => int i; i < 3; i++) {
         note(chordRoot + 2 * i, 0) % 12 => int pc;
-        ((midi - pc) % 12 + 12) % 12 => int d;
-        if(d == 0) return 0;
+        if(((midi - pc) % 12 + 12) % 12 == 0) return 0;
     }
     for(0 => int i; i < 3; i++) {
         note(chordRoot + 2 * i, 0) % 12 => int pc;
         ((midi - pc) % 12 + 12) % 12 => int d;
-        if(d == 1 || d == 11) return 1;
+        if(d == 1 || d == 11 || d == 6) return 1;
     }
     return 0;
+}
+
+// Weak-beat melody degree: the cell's own note if it is playable, else a neighbour; repeats of
+// the previous pitch are avoided while an alternative exists
+fun int weakFit(int dg, int oct) {
+    [dg, dg - 1, dg + 1] @=> int cand[];
+    -1 => int pick;
+    for(0 => int pass; pass < 2 && pick < 0; pass++) {
+        for(0 => int i; i < 3 && pick < 0; i++) {
+            floorMod(chordRoot + cand[i], 7) => int ad;
+            if(scaleType == 0 && (ad == 3 || ad == 6)) continue;
+            if(scaleType == 1 && (ad == 1 || ad == 5)) continue;
+            note(chordRoot + cand[i], oct) => int m;
+            if(clashes(m)) continue;
+            if(pass == 0 && m == lastMelNote) continue;
+            i => pick;
+        }
+    }
+    if(pick < 0) return snapDeg(dg);
+    return cand[pick];
+}
+
+// Upper colour tone of the shimmer stack: the 9th or the 11th when neither is a semitone from a
+// chord tone, else the plain fifth above the pad
+fun float colourFreq() {
+    if(colourOn) {
+        [8, 10] @=> int cands[];
+        for(0 => int k; k < 2; k++) {
+            cands[(chordIdx + k) % 2] => int d;
+            note(chordRoot + d, 5) => int pit;
+            1 => int clear;
+            for(0 => int i; i < 3; i++) {
+                ((pit - note(chordRoot + 2 * i, 0)) % 12 + 12) % 12 => int iv;
+                if(iv == 1 || iv == 11) 0 => clear;
+            }
+            if(clear) return Std.mtof(pit);
+        }
+    }
+    return Std.mtof(padV[2] + 12);
 }
 
 // Re-voice pad + shimmer for the current chord (voice-led), drone/sub targets
 fun void voiceChord() {
     if(chordRoot == voicedRoot) return;
     chordRoot => voicedRoot;
-    voiceLead(padV, chordRoot, 50, 70);
+    voiceLead(padV, chordRoot, 48, 78);
     for(0 => int i; i < 3; i++) {
         Std.mtof(padV[i]) => padT[i];
         Std.mtof(padV[i] + 12) => shimT[i];
-        if(padF[i] < 1.0) { padT[i] => padF[i]; shimT[i] => shimF[i]; }
     }
-    Std.mtof(note(chordRoot, 3)) => droneT;
-    Std.mtof(note(chordRoot, 2)) => subT;
+    colourFreq() => shimT[2];
+    if(padBase[0] < 1.0) {
+        for(0 => int i; i < 3; i++) { padT[i] => padBase[i]; padT[i] => padBase[3 + i]; shimT[i] => shimBank[i]; shimT[i] => shimBank[3 + i]; }
+        1.0 => padXf;
+    } else {
+        1 - padBank => padBank;
+        for(0 => int i; i < 3; i++) padT[i] => padBase[padBank * 3 + i];
+        0.0 => padXf;
+        for(0 => int i; i < 3; i++) shimT[i] => shimBank[padBank * 3 + i];
+    }
+    chordRoot => int pedalRoot;
+    if(pedalMode == 1) 0 => pedalRoot;
+    if(pedalMode == 2) 4 => pedalRoot;
+    29 + floorMod(note(pedalRoot, 0) - 29, 12) => int subMidi;
+    Std.mtof(subMidi + 12) => droneT;
+    Std.mtof(subMidi) => subT;
     if(droneCarr.freq() < 21.0 || masterGain < 0.001) {
-        droneT => droneCarr.freq; subT => subDrone.freq;
+        droneT => droneCarr.freq; subT => subDrone.freq; subT => subSin.freq;
     }
-    if(note(chordRoot, 5) > 72) 4 => melOct; else 5 => melOct;
+    // melody octave: the one that puts the cell's opening note nearest the last pitch played
+    72 => int tgt;
+    if(lastMelNote != REST) lastMelNote => tgt;
+    1000 => int bestD;
+    for(4 => int o; o <= 6; o++) {
+        note(chordRoot + cellOpen, o) => int pit;
+        if(pit < 58 || pit > 74) continue;
+        Math.abs(pit - tgt) => int dd;
+        if(dd < bestD) { dd => bestD; o => melOct; }
+    }
     // Sustaining strings follow the pad's voice-leading instead of hanging over
     if(strAmpCurrent > 0.001) { Std.mtof(padV[1]) => strT1; Std.mtof(padV[2]) => strT2; }
 }
@@ -411,43 +695,53 @@ fun void readState() {
            (musicSig < 0 || phraseBar == 15 || masterTarget < 0.01)) {
             newSig => musicSig;
             Math.srandom(newSeed * 7919 + newKey * 31 + newScale + 1);
-        newKey % 12 => key;
-        newScale % 4 => scaleType;
-        newSeed % 256 => seed;
-        seed % progs.cap() => progIdx;
-        // Dark progressions (idx 2-5) use dark scales
-        // (seed / 6) decouples the scale from progIdx (= seed % 6).
-        // Diminished (5) is left out: all-diminished triads for minutes is noise, not dread.
-        if(progIdx >= 2) {
-            1 => mood;
-            [2, 3, 4] @=> int dark[];
-            dark[(seed / 6) % 3] => scaleType; // harmonic minor, phrygian, natural minor
-        } else {
-            0 => mood;
-            [0, 1, 6] @=> int warm[];
-            warm[(seed / 6) % 3] => scaleType; // pentatonic major/minor, major
-        }
-        -1 => phraseBar; // the advance below lands it on bar 0
-        0 => chordIdx;
-        0 => phraseStep;
-        0 => phraseRepeat;
-        for(0 => int ci; ci < 4; ci++) -1 => chordSub[ci];
-        progs[progIdx][0] => chordRoot;
+            newKey % 12 => key;
+            newSeed % 256 => seed;
+            scalePool[floorMod(newScale, 4)][(seed / 9) % 2] => scaleType;
+            if(scaleType >= 2 && scaleType <= 4) 1 => mood; else 0 => mood;
+            int cand[progs.cap()];
+            0 => int nc;
+            for(0 => int p; p < progs.cap(); p++) if(progOk(p)) { p => cand[nc]; nc++; }
+            cand[((seed / 6) + (seed / 40)) % nc] => progIdx;
+            -1 => phraseBar; // the advance below lands it on bar 0
+            0 => chordIdx;
+            0 => phraseStep;
+            0 => phraseRepeat;
+            0 => leadBlocks;
+            -1 => leadRep;
+            for(0 => int ci; ci < 4; ci++) -1 => chordSub[ci];
+            progs[progIdx][0] => chordRoot;
 
-        // Generate arp pattern and arrangement from seed
-        generateArp();
-        generateArrangement();
-        -99 => voicedRoot; // new key/scale: re-voice even if the root degree is unchanged
-        voiceChord();
+            generateArp();
+            generateArrangement();
+            -99 => voicedRoot; // new key/scale: re-voice even if the root degree is unchanged
+            voiceChord();
         }
 
         if(newTs != lastEventTs && newTs > 0) {
             newTs => lastEventTs;
 
-            newEnergy => energy;
-            if(energy > 3) 3 => energy;
-            if(energy < 0) 0 => energy;
+            newEnergy => int ne;
+            if(ne > 3) 3 => ne;
+            if(ne < 0) 0 => ne;
             0 => barsSinceEvent;
+            if(masterTarget < 0.01) {
+                // returning from silence: the form starts again at its statement
+                ne => energy;
+                0 => pendFlag;
+                -1 => phraseBar;
+                0 => phraseStep;
+                0 => phraseRepeat;
+                0 => leadBlocks;
+                -1 => leadRep;
+                for(0 => int ci; ci < 4; ci++) -1 => chordSub[ci];
+                generateArrangement();
+                -99 => voicedRoot;
+            } else {
+                // energy changes wait for the next 4-bar boundary
+                ne => pendEnergy;
+                1 => pendFlag;
+            }
 
             // Coming back from silence? Ethereal ambient intro
             if(masterTarget < 0.01 && newEnergy >= 2) {
@@ -455,38 +749,31 @@ fun void readState() {
                     1 => introActive;
                     0 => introBar;
                     4 => introLen; // ambient always gets 4-bar intro
-                    400.0 => fxHPF.freq;
+                    400.0 => hpfTarget => hpfCur;
+                    setHPF(400.0);
                 }
             }
 
             1.0 => masterTarget;
 
-            // Cancel auto-evolution
-            if(autoActive) {
-                0 => autoActive;
-                0 => autoSection;
-                0 => autoSectionBar;
-            }
-
             // Drone always on — pitch glides to the chord root (substep loop)
-            0.06 => droneAmpTarget;
+            droneLv => droneAmpTarget;
             voiceChord();
 
             // Arrangement mask gates initial layer targets
             effLevel(phraseBar) => int initArr;
             if(phraseBar < 0) effLevel(0) => initArr;
-            if(initArr >= 1) 0.05 => subAmpTarget;
-            else 0.0 => subAmpTarget;
+            if(initArr >= 1) subLv => subAmpTarget; else 0.0 => subAmpTarget;
             if(initArr >= 2) {
-                0.04 => padAmpTarget;
-                0.006 => texAmpTarget;
+                padLv * 0.5 => padAmpTarget;
+                texLv => texAmpTarget;
             } else {
                 0.0 => padAmpTarget;
                 0.0 => texAmpTarget;
             }
             if(initArr >= 3) {
-                0.03 => shimAmpTarget;
-                0.03 => arpAmpTarget;
+                shimLv => shimAmpTarget;
+                arpLv => arpAmpTarget;
             } else {
                 0.0 => shimAmpTarget;
                 0.0 => arpAmpTarget;
@@ -495,24 +782,22 @@ fun void readState() {
     }
 }
 
-// ============ MAIN LOOP ============
 // ============ NOW PLAYING (read by the Claude Code mod) ============
 fun void writeNow() {
     if(nowPath == "") return;
     FileIO nf;
     if(!nf.open(nowPath, FileIO.WRITE)) return;
     "" => string sc;
-    for(0 => int i; i < scales[scaleType].cap(); i++) {
+    for(0 => int i; i < 7; i++) {
         if(i > 0) "," +=> sc;
-        scales[scaleType][i] + "" +=> sc;
+        harm[scaleType][i] + "" +=> sc;
     }
     "" => string pr;
     for(0 => int i; i < progs[progIdx].cap(); i++) {
         if(i > 0) "," +=> pr;
         progs[progIdx][i] + "" +=> pr;
     }
-    0 => int lvl;
-    if(phraseBar >= 0 && phraseBar < 16) arrangement[phraseBar] => lvl;
+    effLevel(phraseBar) => int lvl;
     0 => int on;
     if(masterTarget > 0.01) 1 => on;
     "" => string ar;
@@ -524,7 +809,7 @@ fun void writeNow() {
     nf.write("bpm " + (BPM $ int) + "\n");
     nf.write("tick " + stepCount + "\n");
     nf.write("energy " + energy + "\n");
-    nf.write("key " + key + "\n");
+    nf.write("key " + ((key + keyOff) % 12) + "\n");
     nf.write("seed " + seed + "\n");
     nf.write("scale " + sc + "\n");
     nf.write("prog " + pr + "\n");
@@ -538,6 +823,7 @@ fun void writeNow() {
     nf.close();
 }
 
+// ============ MAIN LOOP ============
 while(true) {
     stepCount % 16 => int s;
     if(s == 1) writeNow(); // after the bar boundary settled
@@ -556,55 +842,66 @@ while(true) {
         phraseBar + 1 => phraseBar;
         if(phraseBar >= 16) {
             0 => phraseBar;
-            phraseRepeat + 1 => phraseRepeat;
+            if(masterTarget > 0.01) phraseRepeat + 1 => phraseRepeat;
             for(0 => int ci; ci < 4; ci++) -1 => chordSub[ci];
             if(phraseRepeat % 3 == 2 && energy >= 2) {
+                // Deceptive resolution: up 5 degrees, skipped unless it is a real chord
                 (seed * 13 + phraseRepeat) % 4 => int subIdx;
-                // Deceptive resolution: up 5 degrees
-                // (+5 in a 7-note scale; +3 in pentatonic — +5 there is just the octave)
-                scales[scaleType].cap() => int sn;
-                (progs[progIdx][subIdx] + sn - 2) % sn => chordSub[subIdx];
+                (progs[progIdx][subIdx] + 5) % 7 => int subRoot;
+                if(chordOk(subRoot)) subRoot => chordSub[subIdx];
             }
+            generateArrangement();
+            -99 => voicedRoot;
         }
-        phraseBar / 4 => chordIdx;
-        if(chordIdx >= progs[progIdx].cap()) 0 => chordIdx;
+        if(phraseBar == 0) 0 => leadBlocks;
+        -1 => lastDropBar;
+        0 => chordIdx;
+        for(0 => int ci; ci < 4; ci++) if(phraseBar >= chordBegin[ci]) ci => chordIdx;
         progs[progIdx][chordIdx] => chordRoot;
         if(chordSub[chordIdx] >= 0) chordSub[chordIdx] => chordRoot;
 
         // ---- ARRANGEMENT GATING: control which layers are active ----
+        if(pendFlag && phraseBar % 4 == 0) { pendEnergy => energy; 0 => pendFlag; }
         effLevel(phraseBar) => arrLvl;
         arrLvl => int arrLevel;
         voiceChord();
-        // Drone is always on
-        // Sub: arrangement >= 1
-        if(arrLevel >= 1) {
-            0.05 => subAmpTarget;
-        } else {
-            0.0 => subAmpTarget;
+        // Which statement of the motif this 4-bar block plays, counted from the lead's entry
+        if(phraseBar % 4 == 0) {
+            if(arrLevel >= 3) {
+                leadBlocks => leadRep;
+                leadBlocks + 1 => leadBlocks;
+                if(leadRep > 3) 3 => leadRep;
+            } else -1 => leadRep;
         }
-        // Pad: arrangement >= 2, with dynamics following phrase position
+        (phraseBar - chordBegin[chordIdx]) * 4 / chordLen[chordIdx] => int chordBar;
+
+        // Sub: arrangement >= 1
+        if(arrLevel >= 1) subLv => subAmpTarget; else 0.0 => subAmpTarget;
+        // Pad: arrangement >= 2, dynamics follow the chord's four bars
         if(arrLevel >= 2) {
-            phraseBar % 4 => int chordBar;
-            if(chordBar < 2) 0.04 => padAmpTarget;      // bars 1-2: gentle swell
-            else if(chordBar == 2) 0.07 => padAmpTarget; // bar 3: peak
-            else 0.03 => padAmpTarget;                     // bar 4: pull back
+            [1.0, 1.0, 2.0, 0.7] @=> float padArc[];
+            padLv * 0.5 * padArc[chordBar] => padAmpTarget;
             if(energy >= 3) padAmpTarget * 1.3 => padAmpTarget;
-            0.006 => texAmpTarget;
+            [700.0, 1000.0, 1500.0, 2100.0] @=> float padOpen[];
+            padOpen[chordBar] => padFiltTarget;
+            if(mood == 1) padFiltTarget * 0.8 => padFiltTarget;
+            texLv => texAmpTarget;
         } else {
             0.0 => padAmpTarget;
             0.0 => texAmpTarget;
         }
-        // Shimmer + arp: arrangement >= 3
+        if(arrLevel >= 2) pngLv => pngAmpTarget; else 0.0 => pngAmpTarget;
+        // Shimmer + lead: arrangement >= 3
         if(arrLevel >= 3) {
-            0.03 => shimAmpTarget;
-            0.03 => arpAmpTarget;
+            shimLv * fxShimMul => shimAmpTarget;
+            arpLv => arpAmpTarget;
         } else {
             0.0 => shimAmpTarget;
-            0.0 => arpAmpTarget; // layer gate fades; ringing notes + echoes tail off
+            0.0 => arpAmpTarget;
         }
 
         // Energy decay
-        if(barsSinceEvent > 10 && energy > 0) {
+        if(barsSinceEvent > 10 && energy > 0 && phraseBar % 4 == 0) {
             energy - 1 => energy;
             0 => barsSinceEvent;
         }
@@ -620,26 +917,27 @@ while(true) {
             if(introBar > introLen) {
                 // Resolve — full sound opens
                 0 => introActive;
-                20.0 => fxHPF.freq;
-                0.25 => rvMix.gain;
-                0.45 => rvFb1.gain; 0.43 => rvFb2.gain;
+                rvWetBase => rvWetT => rvWetC;
+                rvFbBase => rvFbT => rvFbC;
             } else {
                 introBar $ float / introLen $ float => float p;
-                // HPF sweeps down: gentle, ethereal
-                400.0 * (1.0 - p) * (1.0 - p) + 20.0 => fxHPF.freq;
-                // Reverb wash: lush, enveloping
-                0.38 => rvMix.gain;
-                0.50 => rvFb1.gain; 0.48 => rvFb2.gain;
-                // Shimmer swell during intro
-                0.05 + p * 0.02 => shimAmpTarget;
+                rvWetBase * 1.5 => rvWetT;
+                rvFbBase + 0.03 => rvFbT;
+                if(arrLevel < 3) shimLv * (1.6 + 0.6 * p) => shimAmpTarget;
             }
         }
 
         // ---- FX: occasional tension/release ----
-        if(fxType == 0 && energy >= 2 && phraseBar == 12 && !introActive) {
+        if(fxType == 0 && energy >= 2 && phraseBar == 12 && !introActive && formPass == 3) {
+            (phraseRepeat / 6) % 2 + 1 => int bt;
+            if(bt == 2) 3 => fxType; else 1 => fxType;
+            0 => fxBar;
+            4 => fxLen;
+        }
+        if(fxType == 0 && energy >= 2 && phraseBar == 12 && !introActive && formPass != 3) {
             (seed * 7 + stepCount / 320) % 5 => int fxRoll;
-            if(fxRoll <= 2) {
-                fxRoll + 1 => fxType;
+            if(fxRoll <= 1) {
+                ((seed / 5) + stepCount / 320) % 3 + 1 => fxType;
                 0 => fxBar;
                 4 => fxLen;
             }
@@ -648,101 +946,117 @@ while(true) {
             fxBar + 1 => fxBar;
             if(fxBar > fxLen) {
                 0 => fxType; 0 => fxBar;
+                1.0 => fxShimMul;
             } else {
                 fxBar $ float / fxLen $ float => float p;
-                if(fxType == 1) {
-                    // HPF sweep: very subtle for ambient — just thin the low end slightly
-                    20.0 + p * p * 400.0 => fxHPF.freq;
-                } else if(fxType == 2) {
-                    // Reverb wash: lush swell
-                    0.25 + p * 0.20 => rvMix.gain;
-                    0.45 + p * 0.10 => rvFb1.gain;
-                    0.43 + p * 0.10 => rvFb2.gain;
+                if(fxType == 2) {
+                    rvWetBase * (1.0 + p * 0.3) => rvWetT;
+                    rvFbBase + p * 0.03 => rvFbT;
                 } else if(fxType == 3) {
-                    // Shimmer swell: boost shimmer layer
-                    0.03 + p * 0.04 => shimAmpTarget;
+                    1.0 + p * 1.3 => fxShimMul;
+                    if(arrLevel >= 3) shimLv * fxShimMul => shimAmpTarget;
                 }
             }
         }
         if(fxType == 0 && !introActive) {
-            if(rvMix.gain() > 0.26) rvMix.gain() * 0.95 + 0.25 * 0.05 => rvMix.gain;
-            if(rvFb1.gain() > 0.46) rvFb1.gain() * 0.95 + 0.45 * 0.05 => rvFb1.gain;
-            if(rvFb2.gain() > 0.44) rvFb2.gain() * 0.95 + 0.43 * 0.05 => rvFb2.gain;
+            rvWetBase => rvWetT;
+            rvFbBase => rvFbT;
         }
     }
 
-    // ---- DRONE / PAD / SHIMMER pitches: voiced at the bar (voiceChord), glide in substeps ----
-
-    // ---- MELODY: cell phrase (relative to chordRoot), round-robin bell voices ----
-    phraseBar / 4 => int motifRep;
+    // ---- LEAD: cell phrase (relative to chordRoot), round-robin bell voices ----
     arpLine[phraseStep] => int rel;
-    // Rep 4 ornament: approach note (step below) into each bar-downbeat note
-    if(rel == -99 && motifRep == 3 && phraseStep % 16 == 14 && arpLine[(phraseStep + 2) % 64] > -99)
-        arpLine[(phraseStep + 2) % 64] - 1 => rel;
-    if(rel > -99 && arrLvl >= 3) {
-        phraseStep / 16 => int mBar;
-        1 => int play;
-        if(motifRep == 1 && (seed + phraseStep) % 5 == 0 && phraseStep != 60) 0 => play; // drop a note
-        if(play) {
-            melOct => int oct;
-            // Non-chord tone a semitone off the harmony: step to a neighbour degree
-            if(clashes(note(chordRoot + rel, oct))) {
-                note(chordRoot + rel - 1, oct) => int dn;
-                if(!clashes(dn) && dn != lastMelNote) rel - 1 => rel;
-                else if(!clashes(note(chordRoot + rel + 1, oct))) rel + 1 => rel;
-                else rel - 1 => rel;
-            }
-            note(chordRoot + rel, oct) => int mn;
-            if(motifRep == 2 && mBar == 2 && mn + 12 <= 86) mn + 12 => mn; // octave lift on the peak
-            mn => lastMelNote;
-            Std.mtof(mn) => float f;
-            arpVoice => int v;
-            1 - arpVoice => arpVoice;
-            f * 0.998 => arpA[v].freq; f * 1.002 => arpB[v].freq;
-            // contour: bar 3 peaks, bar 4 pulls back; ±5% humanize
-            [0.8, 0.85, 1.0, 0.7] @=> float cont[];
-            cont[mBar] + ((seed * 17 + stepCount) % 100 - 50) / 1000.0 => arpPeak[v];
-            1 => arpAtk[v];
-            // Strings: shadow a chord-tone melody note with a bowed 3rd-dyad,
-            // once in bars 1 and 3 of the phrase
-            scales[scaleType].cap() => int sn;
-            ((rel % sn) + sn) % sn => int rd;
-            if((rd == 0 || rd == 2 || rd == 4) && (mBar == 0 || mBar == 2) && phraseBar != lastStrNote) {
-                phraseBar => lastStrNote; // one bowed dyad per bar
-                Std.mtof(note(chordRoot + rel, oct - 1)) => float f1;
-                2 => int up; if(rd == 4) sn - 4 => up; // 5th -> root above, never the 7th
-                Std.mtof(note(chordRoot + rel + up, oct - 1)) => float f2;
-                f1 => strT1; f2 => strT2;
-                if(str1a.freq() < 21.0 || strAmpCurrent < 0.001) { f1 => strF1; f2 => strF2; }
-                0.022 => strAmpTarget;
-                2200.0 + Math.random2f(0.0, 600.0) => strFiltTarget;
+    phraseStep / 16 => int mBar;
+    0 => int shortNote;
+    if(leadRep >= 0 && arrLvl >= 3) {
+        if(rel == REST && leadRep == 3 && phraseStep % 16 == 14 && phraseStep + 2 < 64 &&
+           arpLine[phraseStep + 2] != REST && (seed / 3 + phraseRepeat + mBar) % 2 == 0) {
+            arpLine[phraseStep + 2] - 1 => rel;
+            1 => shortNote;
+        }
+        if(rel != REST) {
+            1 => int play;
+            if(leadRep == 1 && mBar > 0 && phraseStep != 60 && lastDropBar != phraseBar &&
+               (seed + phraseStep + phraseRepeat * 3) % 5 == 0) { 0 => play; phraseBar => lastDropBar; }
+            if(play) {
+                melOct => int oct;
+                rel => int dg;
+                if(!shortNote) {
+                    if(phraseStep % 8 == 0) {
+                        snapDeg(dg) => dg;
+                    } else {
+                        weakFit(dg, oct) => dg;
+                    }
+                }
+                note(chordRoot + dg, oct) => int mn;
+                if(leadRep == 2 && phraseStep == peakStep && mn + 12 <= 86) mn + 12 => mn;
+                mn => lastMelNote;
+                Std.mtof(mn) => float f;
+                arpVoice => int v;
+                (arpVoice + 1) % 4 => arpVoice;
+                f * 0.998 => arpA[v].freq; f * 1.002 => arpB[v].freq;
+                // contour: bar 3 peaks, bar 4 pulls back
+                [0.8, 0.85, 1.0, 0.7] @=> float cont[];
+                cont[mBar] + jitter(seed * 7919 + stepCount * 31 + 1) => arpPk[v].gain;
+                floorMod(dg, 7) => int rd;
+                2800 => int decay;
+                if(rd != 0 && rd != 2 && rd != 4) 1200 => decay;
+                if(shortNote) 900 => decay;
+                arpEnv[v].set(14::ms, decay::ms, 0.0, 300::ms);
+                arpEnv[v].keyOn();
+                // Strings: shadow a chord-tone melody note with a bowed 3rd-dyad,
+                // once in bars 1 and 3 of the phrase
+                if((rd == 0 || rd == 2 || rd == 4) && (mBar == 0 || mBar == 2) && phraseBar != lastStrNote) {
+                    phraseBar => lastStrNote; // one bowed dyad per bar
+                    Std.mtof(note(chordRoot + dg, oct - 1)) => float f1;
+                    2 => int up; if(rd == 4) 3 => up; // 5th -> root above, never the 7th
+                    Std.mtof(note(chordRoot + dg + up, oct - 1)) => float f2;
+                    f1 => strT1; f2 => strT2;
+                    if(str1a.freq() < 21.0 || strAmpCurrent < 0.001) { f1 => strF1; f2 => strF2; }
+                    strLv => strAmpTarget;
+                    2200.0 + Math.random2f(0.0, 600.0) => strFiltTarget;
+                }
             }
         }
     }
     if(arrLvl < 3) 0.0 => strAmpTarget;
 
     // ---- TEXTURE: noise breath, gated by arrangement ----
-    if(arrLvl >= 2 && s == 0 && Math.random2(0, 3) == 0) {
-        300.0 + Math.random2f(0.0, 600.0) => texBP.freq;
-        0.008 => texAmpTarget;
+    if(arrLvl >= 2 && stepCount % 53 == 0) {
+        300.0 + Math.random2f(0.0, 600.0) => texBPT;
+        texLv * 1.3 => texAmpTarget;
     }
 
-    // ---- SAMPLE TEXTURES: occasional percussion accents ----
-    if(useSamples && arrLvl >= 2 && s == 0) {
-        (seed + phraseBar * 11) % 12 => int texRoll;
-        if(texRoll == 0 && phraseBar % 4 == 0) {
-            // Triangle hit on chord changes
-            0 => smpTriangle.pos; 0.04 => smpTriangleG.gain;
-        } else if(texRoll == 1 && phraseBar == 8) {
-            // Belltree at midpoint of phrase
-            0 => smpBelltree.pos; 0.03 => smpBelltreeG.gain;
-        } else if(texRoll == 2 && phraseBar % 8 == 7) {
-            // Sizzle cymbal at phrase boundaries
-            0 => smpSizzle.pos; 0.025 => smpSizzleG.gain;
-        } else if(texRoll >= 3 && texRoll <= 4 && phraseBar % 2 == 0 && arrLvl >= 3) {
-            // Gentle shaker on every other bar when full arrangement
-            0 => smpShaker.pos; 0.02 => smpShakerG.gain;
+    // ---- PING BELLS: own 43-step loop, chord tones in the octave above the lead ----
+    stepCount % 43 => int pl;
+    if(arrLvl >= 2 && (pl == 0 || pl == 19 || pl == 31)) {
+        [0, 2, 4] @=> int pdeg[];
+        note(chordRoot + pdeg[(seed + stepCount / 43 + pl) % 3], 6) => int pm;
+        while(pm > 88) pm - 12 => pm;
+        pngVoice => int pv;
+        1 - pngVoice => pngVoice;
+        Std.mtof(pm) * 0.998 => pngA[pv].freq; Std.mtof(pm) * 1.002 => pngB[pv].freq;
+        0.6 + jitter(seed * 7919 + stepCount * 31 + 3) => pngPk[pv].gain;
+        [-0.5, 0.0, 0.5] @=> float ppan[];
+        ppan[(stepCount / 43) % 3] => pngP.pan;
+        pngEnv[pv].keyOn();
+    }
+
+    // ---- SAMPLE TEXTURES: independent prime-length loops, plus swells into chord changes ----
+    if(useSamples) {
+        phraseBar - chordBegin[chordIdx] => int bic;
+        if(s == 0 && arrLvl >= 2 && bic == chordLen[chordIdx] - 1 &&
+           (chordIdx == 3 || (seed + phraseRepeat + chordIdx) % 3 == 0)) {
+            -3.0 => smpWash.rate; smpWash.samples() - 1 => smpWash.pos; 2.0 => smpWashG.gain;
         }
+        if(s == 0 && arrLvl >= 2 && bic == 0 && (seed + phraseRepeat + chordIdx) % 3 == 1) {
+            0.5 => smpBelltree.rate; 0 => smpBelltree.pos; 1.2 => smpBelltreeG.gain;
+        }
+        if(arrLvl >= 2 && stepCount % 97 == 40) { 1.0 => smpTriangle.rate; 0 => smpTriangle.pos; 1.0 => smpTriangleG.gain; }
+        if(arrLvl >= 2 && stepCount % 211 == 100) { 0 => smpSizzle.pos; 1.0 => smpSizzleG.gain; }
+        if(arrLvl >= 2 && stepCount % 131 == 60) { 0 => smpBells.pos; 0.5 => smpBellsG.gain; }
+        if(arrLvl >= 3 && stepCount % 61 == 20) { 0 => smpShaker.pos; 0.3 => smpShakerG.gain; }
+        if(arrLvl >= 3 && stepCount % 79 == 33) { 0 => smpCabasa.pos; 0.6 => smpCabasaG.gain; }
     }
 
     // ---- Advance phraseStep (wraps at 64) ----
@@ -750,111 +1064,130 @@ while(true) {
 
     // ---- SUBSTEP UPDATES ----
     for(0 => int sub; sub < SUBSTEPS; sub++) {
-        // Drone envelope + FM drift (darker in tension)
-        droneAmpCurrent + (droneAmpTarget - droneAmpCurrent) * 0.003 => droneAmpCurrent;
+        now / second => tSec;
+
+        if(introActive) {
+            ((introBar - 1) * 16 + s + 1) $ float / ((introLen - 1) * 16) $ float => float q;
+            if(q > 1.0) 1.0 => q;
+            400.0 * (1.0 - q) * (1.0 - q) + 20.0 => hpfTarget;
+        } else if(fxType == 1) {
+            ((fxBar - 1) * 16 + s + 1) $ float / (fxLen * 16) $ float => float p;
+            20.0 + p * p * 400.0 => hpfTarget;
+        } else {
+            20.0 => hpfTarget;
+        }
+        sm(rvWetC, rvWetT, 1.2) => rvWetC;
+        sm(rvFbC, rvFbT, 1.2) => rvFbC;
+        rvWetC => rvOutL.gain; rvWetC => rvOutR.gain;
+        for(0 => int i; i < 4; i++) rvFbC => rvG[i].gain;
+
+        // Drone: FM depth and filters drift over tens of seconds
+        sm(droneAmpCurrent, droneAmpTarget, 2.5) => droneAmpCurrent;
         droneAmpCurrent => droneG.gain;
         if(mood == 1) {
-            // Dark mood: wider FM modulation, more dissonant harmonics
-            25.0 + 50.0 * Math.sin(stepCount * 0.0004) => droneModTarget;
-            150.0 + 80.0 * Math.sin(stepCount * 0.00015) => droneFilt.freq;
-            200.0 + 100.0 * Math.sin(stepCount * 0.0002) => droneWF.freq;
+            70.0 + 90.0 * Math.sin(TAU * tSec / 63.0) => droneModTarget;
+            420.0 + 220.0 * Math.sin(TAU * tSec / 47.0) => droneFilt.freq;
+            200.0 + 100.0 * Math.sin(TAU * tSec / 31.0) => droneWF.freq;
         } else {
-            15.0 + 25.0 * Math.sin(stepCount * 0.0003) => droneModTarget;
-            220.0 + 100.0 * Math.sin(stepCount * 0.0002) => droneFilt.freq;
-            300.0 + 150.0 * Math.sin(stepCount * 0.00025) => droneWF.freq;
+            45.0 + 60.0 * Math.sin(TAU * tSec / 71.0) => droneModTarget;
+            520.0 + 260.0 * Math.sin(TAU * tSec / 53.0) => droneFilt.freq;
+            300.0 + 150.0 * Math.sin(TAU * tSec / 37.0) => droneWF.freq;
         }
-        droneMod.gain() + (droneModTarget - droneMod.gain()) * 0.002 => droneMod.gain;
-        // Pitch glide to the chord root (~2s), detuned pair with slow drift
+        sm(droneMod.gain(), droneModTarget, 3.0) => droneMod.gain;
+        // Pitch glide to the chord root, detuned pair with slow drift
         if(droneT > 0.0) {
-            droneCarr.freq() + (droneT - droneCarr.freq()) * 0.06 => droneCarr.freq;
-            subDrone.freq() + (subT - subDrone.freq()) * 0.06 => subDrone.freq;
+            sm(droneCarr.freq(), droneT, 0.9) => droneCarr.freq;
+            sm(subDrone.freq(), subT, 0.9) => subDrone.freq;
+            subDrone.freq() => subSin.freq;
         }
         droneCarr.freq() * 1.5 => droneMod.freq;
         droneCarr.freq() * 0.998 => droneWarm1.freq;
-        droneCarr.freq() * (1.002 + 0.0006 * Math.sin(stepCount * 0.0011)) => droneWarm2.freq;
+        droneCarr.freq() * (1.002 + 0.0015 * Math.sin(TAU * tSec / 37.0)) => droneWarm2.freq;
 
-        // Sub drone
-        subAmpCurrent + (subAmpTarget - subAmpCurrent) * 0.003 => subAmpCurrent;
+        sm(subAmpCurrent, subAmpTarget, 2.5) => subAmpCurrent;
         subAmpCurrent => subG.gain;
 
-        // Pad: breathing amplitude + filter LFO
-        padBreathPhase + 0.0008 => padBreathPhase;
-        0.0012 => float padLfoRate;
+        // Pad: breathing amplitude + filter LFO (rate follows arrangement and phrase position)
+        padBreathPhase + 0.0112 => padBreathPhase;
+        0.0075 => float padLfoRate;
         if(arrLvl >= 3) padLfoRate * 1.4 => padLfoRate;
-        if(phraseBar % 4 == 2) padLfoRate * 1.2 => padLfoRate;
-        if(phraseBar >= 12) padLfoRate * 0.8 => padLfoRate;
+        if(phraseBar % 4 == 2) padLfoRate * 1.3 => padLfoRate;
+        if(phraseBar >= 12) padLfoRate * 0.7 => padLfoRate;
         padLfoPhase + padLfoRate => padLfoPhase;
-        // Amplitude breathes slowly
-        padAmpTarget * (0.85 + 0.15 * Math.sin(padBreathPhase)) => float padBreathGain;
-        padAmpCurrent + (padBreathGain - padAmpCurrent) * 0.005 => padAmpCurrent;
-        padAmpCurrent => padG.gain;
-        // Note: padAmpTarget is set per-bar by arrangement gating with phrase dynamics
-        // Filter sweeps slowly
-        Math.sin(padLfoPhase) * 300.0 => float padLfoMod;
-        padFilt.freq() + ((padFiltTarget + padLfoMod) - padFilt.freq()) * 0.008 => padFilt.freq;
-        if(padFiltTarget > 500.0) padFiltTarget * 0.99998 => padFiltTarget;
+        padAmpTarget * (0.82 + 0.18 * Math.sin(padBreathPhase)) => float padBreathGain;
+        sm(padAmpCurrent, padBreathGain, 1.5) => padAmpCurrent;
+        padAmpCurrent => padGL.gain; padAmpCurrent => padGR.gain;
+        Math.sin(padLfoPhase) * 350.0 => float padLfoMod;
+        sm(padFiltL.freq(), padFiltTarget + padLfoMod, 1.8) => float pf;
+        pf => padFiltL.freq;
+        pf * (1.0 + 0.04 * Math.sin(padLfoPhase * 0.7 + 1.0)) => padFiltR.freq;
 
-        // Pad: voices glide (~1s) to the voice-led targets; detuned pairs with
-        // slow drift on the b side (computed from the base, never cumulative)
-        0.0 => float drift;
-        for(0 => int i; i < 3; i++) {
-            padF[i] + (padT[i] - padF[i]) * 0.08 => padF[i];
-            shimF[i] + (shimT[i] - shimF[i]) * 0.08 => shimF[i];
+        // Pad and shimmer banks crossfade over about 2.4 s; the idle bank is retuned before it fades in
+        if(padXf < 1.0) {
+            padXf + subDt / 2.4 => padXf;
+            if(padXf > 1.0) 1.0 => padXf;
         }
-        0.0015 * Math.sin(stepCount * 0.0011) => drift;
-        padF[0] * 0.997 => pad1a.freq; padF[0] * (1.003 + drift) => pad1b.freq;
-        padF[1] * 0.997 => pad2a.freq; padF[1] * (1.003 - drift) => pad2b.freq;
-        padF[2] * 0.998 => pad3a.freq; padF[2] * (1.002 + drift * 0.7) => pad3b.freq;
-        shimF[0] => shim1.freq; shimF[1] => shim2.freq; shimF[2] * 1.001 => shim3.freq;
+        Math.sin(padXf * 1.5707963) => float gIn;
+        Math.cos(padXf * 1.5707963) => float gOut;
+        gIn => padBG[padBank * 2].gain; gIn => padBG[padBank * 2 + 1].gain;
+        gOut => padBG[(1 - padBank) * 2].gain; gOut => padBG[(1 - padBank) * 2 + 1].gain;
+        0.002 * Math.sin(TAU * tSec / 37.0) => float drift;
+        for(0 => int bk; bk < 2; bk++) {
+            padBase[bk * 3] => float f0; padBase[bk * 3 + 1] => float f1; padBase[bk * 3 + 2] => float f2;
+            f0 * 0.997 => padO[bk * 6].freq; f0 * (1.003 + drift) => padO[bk * 6 + 1].freq;
+            f1 * 0.997 => padO[bk * 6 + 2].freq; f1 * (1.003 - drift) => padO[bk * 6 + 3].freq;
+            f2 * 0.998 => padO[bk * 6 + 4].freq; f2 * (1.002 + drift * 0.7) => padO[bk * 6 + 5].freq;
+        }
+        // Shimmer: slowly detuned partials with their own vibrato, not a static organ chord
+        for(0 => int bk; bk < 2; bk++) {
+            shimBank[bk * 3] * (1.0 + 0.004 * Math.sin(TAU * tSec / 13.0)) => shimO[bk * 4].freq;
+            shimBank[bk * 3 + 1] * (1.0 + 0.004 * Math.sin(TAU * tSec / 17.0 + 1.0)) => shimO[bk * 4 + 1].freq;
+            shimBank[bk * 3 + 1] * (1.0 + 0.004 * Math.sin(TAU * tSec / 19.0 + 2.0) + 0.003) => shimO[bk * 4 + 2].freq;
+            shimBank[bk * 3 + 2] * (1.0 + 0.004 * Math.sin(TAU * tSec / 23.0 + 3.0)) => shimO[bk * 4 + 3].freq;
+        }
+        gIn => shimBG[padBank * 2].gain; gIn => shimBG[padBank * 2 + 1].gain;
+        gOut => shimBG[(1 - padBank) * 2].gain; gOut => shimBG[(1 - padBank) * 2 + 1].gain;
 
-        // Shimmer: very slow fade in/out
-        shimAmpCurrent + (shimAmpTarget - shimAmpCurrent) * 0.003 => shimAmpCurrent;
-        shimAmpCurrent => shimG.gain;
-        if(shimAmpTarget > 0.002) shimAmpTarget * 0.9999 => shimAmpTarget;
+        // Shimmer: slow fade in/out, with breathing on its own 41 s loop
+        sm(shimAmpCurrent, shimAmpTarget, 3.0) => shimAmpCurrent;
+        (0.6 + 0.4 * Math.sin(TAU * tSec / 41.0)) => float shimLoop;
+        shimAmpCurrent * shimLoop * (0.7 + 0.3 * Math.sin(TAU * tSec / 8.3)) => shimGL.gain;
+        shimAmpCurrent * shimLoop * (0.7 + 0.3 * Math.sin(TAU * tSec / 11.7 + 1.0)) => shimGR.gain;
 
-        // Strings: very slow attack and release — bowed, cinematic
-        strAmpCurrent + (strAmpTarget - strAmpCurrent) * 0.008 => strAmpCurrent;
-        strAmpCurrent => strG.gain;
+        sm(pngAmpCurrent, pngAmpTarget, 2.5) => pngAmpCurrent;
+        pngAmpCurrent => pngG.gain;
+        mgHiss * hissLv => hissGL.gain; mgHiss * hissLv => hissGR.gain;
+
+        // Strings: slow attack and release, bowed
+        if(strAmpTarget > strAmpCurrent) sm(strAmpCurrent, strAmpTarget, 3.0) => strAmpCurrent;
+        else sm(strAmpCurrent, strAmpTarget, 4.0) => strAmpCurrent;
+        strAmpCurrent => strGL.gain; strAmpCurrent => strGR.gain;
         if(strAmpTarget > 0.002) strAmpTarget * 0.9994 => strAmpTarget;
-        strFilt.freq() + (strFiltTarget - strFilt.freq()) * 0.002 => strFilt.freq;
+        sm(strFiltL.freq(), strFiltTarget, 4.0) => float sf;
+        sf => strFiltL.freq; sf => strFiltR.freq;
         if(strFiltTarget > 1200.0) strFiltTarget * 0.99998 => strFiltTarget;
-        // Slow detune drift for living string feel
-        strF1 + (strT1 - strF1) * 0.06 => strF1;
-        strF2 + (strT2 - strF2) * 0.06 => strF2;
-        strF1 * 0.999 => str1a.freq; strF1 * (1.001 + 0.0008 * Math.sin(stepCount * 0.0013)) => str1b.freq;
-        strF2 * 0.998 => str2a.freq; strF2 * (1.002 - 0.0008 * Math.sin(stepCount * 0.0009)) => str2b.freq;
+        sm(strF1, strT1, 0.9) => strF1;
+        sm(strF2, strT2, 0.9) => strF2;
+        strF1 * 0.999 => str1a.freq; strF1 * (1.001 + 0.0008 * Math.sin(TAU * tSec / 29.0)) => str1b.freq;
+        strF2 * 0.998 => str2a.freq; strF2 * (1.002 - 0.0008 * Math.sin(TAU * tSec / 41.0)) => str2b.freq;
 
-        // Melody: layer gate (fast in, slow out) + per-voice soft-attack bell envelopes
-        if(arpAmpTarget > arpAmpCurrent) arpAmpCurrent + (arpAmpTarget - arpAmpCurrent) * 0.05 => arpAmpCurrent;
-        else arpAmpCurrent + (arpAmpTarget - arpAmpCurrent) * 0.006 => arpAmpCurrent;
+        // Lead layer gate (fast in, slow out)
+        if(arpAmpTarget > arpAmpCurrent) sm(arpAmpCurrent, arpAmpTarget, 0.6) => arpAmpCurrent;
+        else sm(arpAmpCurrent, arpAmpTarget, 3.0) => arpAmpCurrent;
         arpAmpCurrent => arpG.gain;
-        for(0 => int i; i < 2; i++) {
-            if(arpAtk[i]) {
-                arpEnv[i] + (arpPeak[i] - arpEnv[i]) * 0.35 => arpEnv[i];
-                if(arpEnv[i] >= arpPeak[i] * 0.95) 0 => arpAtk[i];
-            } else arpEnv[i] * 0.982 => arpEnv[i];
-            arpEnv[i] => arpEnvG[i].gain;
-        }
 
         // Texture breath
-        texAmpCurrent + (texAmpTarget - texAmpCurrent) * 0.003 => texAmpCurrent;
-        texAmpCurrent => texG.gain;
+        sm(texBPL.freq(), texBPT, 2.0) => float tf;
+        tf => texBPL.freq; tf * 1.13 => texBPR.freq;
+        sm(texAmpCurrent, texAmpTarget, 1.5) => texAmpCurrent;
+        texAmpCurrent => texGL.gain; texAmpCurrent => texGR.gain;
         if(texAmpTarget > 0.001) texAmpTarget * 0.9994 => texAmpTarget;
 
-        // Rumble: slow throb with filter movement
-        rumbleAmpCurrent + (rumbleAmpTarget - rumbleAmpCurrent) * 0.002 => rumbleAmpCurrent;
-        rumbleAmpCurrent => rumbleG.gain;
-        // Throb: sine frequency pulses slowly for unease
-        28.0 + 8.0 * Math.sin(stepCount * 0.0006) => rumbleSin.freq;
-        // Filter creeps up during tension, adds presence
-        40.0 + 40.0 * Math.sin(stepCount * 0.0004) => rumbleFilt.freq;
-
-        // FX: smooth HPF back toward 20Hz when not active (skip during intro + HPF sweep)
-        if(fxType != 1 && !introActive) fxHPF.freq() + (20.0 - fxHPF.freq()) * 0.02 => fxHPF.freq;
-
         // Master
-        masterGain + (masterTarget - masterGain) * 0.006 => masterGain;
-        masterGain * volume => master.gain;
+        sm(masterGain, masterTarget, 8.9) => masterGain;
+        masterGain * volume * 0.88 => float mg;
+        mg => mgHiss;
+        mg => voiceL.gain; mg => voiceR.gain; mg => rvSend.gain;
 
         stepDur / SUBSTEPS => now;
     }
